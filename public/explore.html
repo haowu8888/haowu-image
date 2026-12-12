@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>广场 · 显影</title>
+  <meta name="description" content="大家用显影画出来的作品，点「做同款」一键复用提示词。">
+  <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+  <header class="topbar" id="topbar"></header>
+  <main class="explore">
+    <div class="explore-head">
+      <h1>广场</h1>
+      <div class="filters" id="sorts">
+        <button data-sort="new" class="on">最新</button>
+        <button data-sort="hot">热门</button>
+        <button data-sort="featured">精选</button>
+      </div>
+      <div class="filters" id="styleFilter" style="margin-left:auto"></div>
+    </div>
+    <div class="masonry" id="grid"></div>
+    <div style="display:grid;justify-items:center;padding:20px"><button class="btn" id="more" hidden>加载更多</button></div>
+  </main>
+  <script type="module" src="/assets/explore.js"></script>
+</body>
+</html>

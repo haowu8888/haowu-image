@@ -1,0 +1,20 @@
+{
+  "name": "haowu-image",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "显影：AI 图片生成网站（Haowu 通行证登录，按张扣积分）",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "dev": "node --no-warnings src/server.js",
+    "start": "node --no-warnings src/server.js",
+    "backup": "node --no-warnings scripts/backup.js",
+    "import-env": "node --no-warnings scripts/import-env.js",
+    "test": "node --no-warnings --test --test-concurrency=1 --test-timeout=60000 \"test/*.test.js\""
+  },
+  "dependencies": {
+    "sharp": "^0.34.4"
+  }
+}

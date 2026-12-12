@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>显影 · AI 画室</title>
+  <meta name="description" content="写一句话，显影成画面。AI 图片生成，支持参考图改图、风格预设和提示词优化。">
+  <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+  <header class="topbar" id="topbar"></header>
+  <main class="studio">
+    <aside class="composer" aria-label="创作面板">
+      <div class="composer-body">
+        <section>
+          <div class="sec-title"><b>画面描述</b><span id="modeHint">文字生图</span></div>
+          <div class="prompt-box">
+            <textarea id="prompt" maxlength="4000" placeholder="写下你想要的画面，比如：雨夜的老上海弄堂，一只橘猫蹲在霓虹招牌下，电影感光影" aria-label="画面描述"></textarea>
+            <div class="prompt-tools">
+              <button class="chip-btn magic" id="enhance" type="button" hidden></button>
+              <button class="chip-btn" id="clearPrompt" type="button">清空</button>
+              <span class="count" id="count">0 / 4000</span>
+            </div>
+          </div>
+        </section>
+        <section>
+          <div class="sec-title"><b>参考图</b><span>可选，最多 4 张</span></div>
+          <div class="refs" id="refs"></div>
+          <input type="file" id="file" accept="image/png,image/jpeg,image/webp" multiple hidden>
+          <div class="hint">加了参考图就是「改图」：按你的描述修改、换风格或延续人物形象。也可以直接粘贴图片。</div>
+        </section>
+        <section>
+          <div class="sec-title"><b>风格</b></div>
+          <div class="styles" id="styles"></div>
+          <div class="style-desc" id="styleDesc"></div>
+        </section>
+        <section>
+          <div class="sec-title"><b>画幅</b></div>
+          <div class="seg" id="ratios"></div>
+        </section>
+        <section>
+          <div class="sec-title"><b>张数</b></div>
+          <div class="seg" id="counts"></div>
+        </section>
+        <section style="display:grid;gap:12px">
+          <label class="switch"><span>画面里不要文字和水印</span><input type="checkbox" id="noText"></label>
+          <label class="switch"><span>出图后公开到广场</span><input type="checkbox" id="isPublic"></label>
+        </section>
+      </div>
+      <div class="composer-foot">
+        <button class="btn primary go" id="go" type="button"></button>
+        <div class="foot-note"><span id="costNote"></span><a id="buy" target="_blank" rel="noopener" hidden>购买积分</a></div>
+      </div>
+    </aside>
+    <section class="feed" id="feed" aria-live="polite"></section>
+  </main>
+  <script type="module" src="/assets/studio.js"></script>
+</body>
+</html>

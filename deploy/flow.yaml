@@ -1,0 +1,131 @@
+# 显影（AI 生图站）：旧服务器（主机组 outline-server）上拉代码 → 测试 → 构建镜像 → 备份数据库 → 发布 → 健康检查
+# 运行数据在 target 目录下，重建容器不丢：data/（数据库 image.sqlite + images/ 生成的图 + uploads/ 参考图）、backups/（每次发布前的数据库备份）
+#
+# 部署环境（环境与主机 → 环境）的变量：
+#   IMAGE_PUBLIC_URL   用户访问地址，如 https://img.haowu.fun（必填；通行证登录回调由它拼出）
+#   IMAGE_PORT         宿主机端口，只绑 127.0.0.1，由反向代理转发（必填）
+#   IMAGE_ADMIN_EMAILS 管理员邮箱，逗号分隔（必填）
+#   IMAGE_TRUST_PROXY  反向代理层数，默认 1
+#   PASS_URL           通行证地址，默认 https://pass.haowu.fun
+# 机密：IMAGE_PASS_SECRET（通行证后台给应用 image 生成的密钥）
+# 生图接口、价格、风格都在网页后台里配，存在数据库，不放流水线变量
+name: haowu-image
+concurrency:
+  group: haowu-image-prod
+retention:
+  runs: 30
+stages:
+  - name: 发布
+    jobs:
+      - name: deploy
+        timeout: 30m
+        deploy:
+          hosts: outline-server
+          target: /opt/haowu-image
+        env:
+          REPO: https://github.com/haowu8888/haowu-image.git
+          NPM_REGISTRY: https://registry.npmmirror.com
+          BRANCH: main
+          NODE_IMAGE: node:24-alpine
+        steps:
+          - name: 检查配置
+            run: |
+              [ -n "${IMAGE_PUBLIC_URL:-}" ] || { echo "请在部署环境里设置变量 IMAGE_PUBLIC_URL"; exit 1; }
+              [ -n "${IMAGE_PORT:-}" ] || { echo "请在部署环境里设置变量 IMAGE_PORT"; exit 1; }
+              [ -n "${IMAGE_ADMIN_EMAILS:-}" ] || { echo "请在部署环境里设置变量 IMAGE_ADMIN_EMAILS"; exit 1; }
+              [ -n "${IMAGE_PASS_SECRET:-}" ] || { echo "请在部署环境里设置机密 IMAGE_PASS_SECRET（通行证应用 image 的密钥）"; exit 1; }
+              if docker ps --format '{{.Names}} {{.Ports}}' | grep -v '^haowu-image ' | grep -q ":$IMAGE_PORT->"; then
+                echo "端口 $IMAGE_PORT 已被其他容器占用，请修改部署环境的 IMAGE_PORT"; exit 1
+              fi
+          - name: 拉取代码
+            run: |
+              # 服务器直连 GitHub 常断：先确定目标提交，再经加速地址下载，核对提交号一致才构建，防止代理篡改代码
+              # 取目标提交：直连 GitHub 查（单次 20 秒，卡住就重试）；直连一直不通时让两个加速地址各查一次，两边一致才用
+              WANT=""
+              for i in 1 2 3 4 5 6; do
+                WANT="$(timeout 20 git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=10 ls-remote "$REPO" "refs/heads/$BRANCH" | cut -f1)"
+                [ -n "$WANT" ] && break
+                echo "直连 GitHub 查询提交号失败（$i/6）"; sleep 3
+              done
+              for i in 1 2 3; do
+                [ -n "$WANT" ] && break
+                A="$(timeout 30 git ls-remote "https://ghfast.top/$REPO" "refs/heads/$BRANCH" | cut -f1)"
+                B="$(timeout 30 git ls-remote "https://gh-proxy.com/$REPO" "refs/heads/$BRANCH" | cut -f1)"
+                if [ -n "$A" ] && [ "$A" = "$B" ]; then WANT="$A"; echo "直连不通，两个加速地址查到的提交一致"; else echo "加速地址查询失败或不一致（$i/3）：${A:-无} / ${B:-无}"; sleep 5; fi
+              done
+              [ -n "$WANT" ] || { echo "无法获取 $BRANCH 的提交号（直连 GitHub 和加速地址都失败）"; exit 1; }
+              echo "目标提交 $WANT"
+              rm -rf src && git init -q src
+              for url in "https://ghfast.top/$REPO" "https://gh-proxy.com/$REPO" "$REPO"; do
+                if timeout 300 git -C src -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 fetch -q --depth 1 "$url" "$WANT" 2>/dev/null \
+                  || timeout 300 git -C src -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 fetch -q --depth 1 "$url" "$BRANCH"; then
+                  [ "$(git -C src rev-parse FETCH_HEAD)" = "$WANT" ] && { echo "已从 ${url%%/https*} 拉取"; break; }
+                  echo "$url 返回的提交与 GitHub 不一致，跳过"
+                fi
+                [ "$url" = "$REPO" ] && { echo "拉取代码失败"; exit 1; }
+              done
+              git -C src reset -q --hard "$WANT"
+              git -C src log -1 --format='%h %s (%an, %ad)' --date=iso
+          - name: 测试
+            run: |
+              # 源码只读挂载，拷到容器里装依赖（sharp）再跑测试
+              docker run --rm -e NPM_REGISTRY="$NPM_REGISTRY" -v "$PWD/src:/src:ro" "$NODE_IMAGE" \
+                sh -c 'cp -r /src /app && cd /app && npm ci --registry="$NPM_REGISTRY" --no-audit --no-fund && npm test'
+          - name: 构建镜像
+            run: |
+              IMAGE="haowu-image:$FLOW_RUN_NUMBER"
+              docker build --build-arg NPM_REGISTRY="$NPM_REGISTRY" -t "$IMAGE" -t haowu-image:latest src
+              echo "$IMAGE" > image.txt
+          - name: 发布前备份
+            run: |
+              mkdir -p data backups
+              if docker ps --format '{{.Names}}' | grep -qx haowu-image; then
+                docker exec haowu-image npm run backup
+              else
+                echo "首次发布，没有运行中的旧版本，跳过备份"
+              fi
+          - name: 发布
+            run: |
+              IMAGE="$(cat image.txt)"
+              cat > compose.yaml <<'EOF'
+              services:
+                haowu-image:
+                  image: ${IMAGE}
+                  container_name: haowu-image
+                  restart: unless-stopped
+                  env_file: app.env
+                  ports:
+                    - "127.0.0.1:${IMAGE_PORT}:3000"
+                  volumes:
+                    - ./data:/app/data
+                    - ./backups:/app/backups
+              EOF
+              umask 077
+              printf 'IMAGE=%s\nIMAGE_PORT=%s\n' "$IMAGE" "$IMAGE_PORT" > .env
+              cat > app.env <<EOF
+              PORT=3000
+              HOST=0.0.0.0
+              APP_ORIGIN=$IMAGE_PUBLIC_URL
+              DATA_DIR=./data
+              BACKUP_DIR=./backups
+              BACKUP_RETENTION_DAYS=14
+              ADMIN_EMAILS=$IMAGE_ADMIN_EMAILS
+              TRUST_PROXY=${IMAGE_TRUST_PROXY:-1}
+              PASS_URL=${PASS_URL:-https://pass.haowu.fun}
+              PASS_CLIENT_ID=image
+              PASS_CLIENT_SECRET=$IMAGE_PASS_SECRET
+              EOF
+              echo "发布 $IMAGE → $IMAGE_PUBLIC_URL（127.0.0.1:$IMAGE_PORT）"
+              docker compose -p haowu-image up -d --remove-orphans
+          - name: 健康检查
+            run: |
+              for i in $(seq 1 30); do
+                if curl -fsS "http://127.0.0.1:$IMAGE_PORT/health"; then echo; echo "健康检查通过"; exit 0; fi
+                sleep 2
+              done
+              docker logs --tail 80 haowu-image; exit 1
+          - name: 清理旧镜像
+            run: |
+              # 保留最近 3 个版本，方便回滚
+              docker images haowu-image --format '{{.Tag}}' | grep -E '^[0-9]+$' | sort -rn | tail -n +4 | xargs -r -I{} docker rmi "haowu-image:{}" || true
+
