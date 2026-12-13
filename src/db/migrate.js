@@ -146,6 +146,10 @@ const MIGRATIONS = [
     detail TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL
   );
+  `,
+  `
+  CREATE INDEX generations_featured_style ON generations(style_id, published_at DESC, id)
+    WHERE featured = 1 AND is_public = 1 AND hidden = 0 AND status = 'done' AND deleted_at IS NULL;
   `
 ];
 

@@ -3,10 +3,24 @@ import { notFound } from '../shared/errors.js';
 import { now } from '../shared/util.js';
 
 const PAGE = 30;
+const HOT_WINDOW_MS = 30 * 86400_000;
+const POPULARITY = '(g.likes * 2 + g.remixes * 3)';
+
+function galleryOrder(sort) {
+  if (sort === 'home') return `g.featured DESC, CASE WHEN g.published_at >= ? THEN ${POPULARITY} ELSE 0 END DESC, g.published_at DESC, g.id`;
+  if (sort === 'hot') return `${POPULARITY} DESC, g.published_at DESC, g.id`;
+  return 'g.published_at DESC, g.id';
+}
 const PUBLIC_WHERE = "g.is_public = 1 AND g.hidden = 0 AND g.status = 'done' AND g.deleted_at IS NULL";
 
 /** 对外显示的作者名：通行证昵称，没有就用邮箱前两位 */
 export const authorName = (u) => u.display_name || `${String(u.email).slice(0, 2)}***`;
+
+function failureText(g) {
+  if (g.status !== 'failed' || !g.charged || !g.cost) return g.error;
+  const reason = g.error.replace(/（积分已退回）$/, '');
+  return reason + (g.refunded ? '（积分已退回）' : '（积分退回中）');
+}
 
 /** 作品的前台视图：给本人看（mine）带状态和错误，给别人看只有公开信息 */
 export function viewGeneration(g, { mine = false, styleName, author, liked } = {}) {
@@ -23,7 +37,7 @@ export function viewGeneration(g, { mine = false, styleName, author, liked } = {
   if (mine) {
     Object.assign(v, {
       mode: g.mode, noText: Boolean(g.no_text), refIds: JSON.parse(g.ref_ids), cost: g.cost, refunded: Boolean(g.refunded),
-      error: g.error, hidden: Boolean(g.hidden), durationMs: g.duration_ms, startedAt: g.started_at
+      error: failureText(g), hidden: Boolean(g.hidden), durationMs: g.duration_ms, startedAt: g.started_at
     });
   }
   return v;
@@ -42,13 +56,14 @@ export function createGallery(db) {
       if (sort === 'featured') where.push('g.featured = 1');
       if (sort === 'hot') {
         where.push('g.published_at >= ?');
-        args.push(new Date(Date.now() - 30 * 86400_000).toISOString());
+        args.push(new Date(Date.now() - HOT_WINDOW_MS).toISOString());
       }
       if (styleId) {
         where.push('g.style_id = ?');
         args.push(String(styleId));
       }
-      const order = sort === 'hot' ? '(g.likes * 2 + g.remixes * 3) DESC, g.published_at DESC' : 'g.published_at DESC';
+      const order = galleryOrder(sort);
+      if (sort === 'home') args.push(new Date(Date.now() - HOT_WINDOW_MS).toISOString());
       const rows = db.prepare(`
         SELECT g.*, u.display_name, u.email,
           ${viewer ? 'EXISTS(SELECT 1 FROM likes l WHERE l.generation_id = g.id AND l.user_id = ?)' : '0'} AS liked

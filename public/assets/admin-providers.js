@@ -1,0 +1,94 @@
+import { $, api, confirmDialog, esc, toast, toastError } from './ui.js';
+
+const view = $('#view');
+
+export async function providers() {
+  const { items } = await api('/api/admin/providers');
+  view.innerHTML = `
+    <h2>生图接口 <small>文生图和改图分别按列表逐张轮换。失败后换接口，失败的接口与模型组合在 2 分钟内排到最后。</small></h2>
+    <div class="toolbar"><button class="btn primary" id="addProv">添加接口</button></div>
+    <div class="prov">${items.map((p, i) => `
+      <div class="prov-row" data-id="${p.id}">
+        <div class="order"><button data-up="${i}" ${i === 0 ? 'disabled' : ''} aria-label="上移">▲</button><button data-down="${i}" ${i === items.length - 1 ? 'disabled' : ''} aria-label="下移">▼</button></div>
+        <div>
+          <div class="nm">${esc(p.name)} ${p.enabled ? '<span class="pill ok">启用</span>' : '<span class="pill">停用</span>'} ${p.supportsEdit ? '<span class="pill">可改图</span>' : ''}
+            ${p.cooling.length ? `<span class="pill warn">冷却中：${esc(p.cooling.join(', '))}</span>` : ''}</div>
+          <div class="sub">${esc(p.baseUrl)} · 密钥 ${esc(p.apiKey)}</div>
+          <div class="sub">模型：${esc(p.models.split(',').join('、'))}</div>
+          <div class="test-out" id="test-${p.id}"></div>
+        </div>
+        <div class="toolbar">
+          <button class="btn sm" data-test="${p.id}">测试连接</button>
+          <button class="btn sm" data-edit="${p.id}">编辑</button>
+          <button class="btn sm" data-toggle="${p.id}">${p.enabled ? '停用' : '启用'}</button>
+          <button class="btn sm danger" data-del="${p.id}">删除</button>
+        </div>
+      </div>`).join('') || '<div class="empty"><b>还没有接口</b>添加一个 OpenAI 兼容的生图接口（/v1/images/generations），或用 scripts/import-env.js 从 article 配置导入。</div>'}
+    </div>`;
+  $('#addProv').onclick = () => providerForm();
+  view.onclick = (event) => handleProviderAction(event, items).catch(toastError);
+}
+
+async function handleProviderAction(event, items) {
+  const button = event.target.closest('button');
+  if (!button) return;
+  const d = button.dataset;
+  if (d.test) return testProvider(d.test);
+  if (d.edit) return providerForm(items.find((p) => p.id === Number(d.edit)));
+  if (d.toggle) {
+    const p = items.find((item) => item.id === Number(d.toggle));
+    await api(`/api/admin/providers/${p.id}`, { method: 'PUT', body: { enabled: !p.enabled } });
+  } else if (d.del) {
+    if (!(await confirmDialog({ title: '删除这个接口？', ok: '删除', danger: true }))) return;
+    await api(`/api/admin/providers/${d.del}`, { method: 'DELETE' });
+  } else if (d.up !== undefined || d.down !== undefined) {
+    const ids = items.map((p) => p.id);
+    const i = Number(d.up ?? d.down);
+    const j = d.up !== undefined ? i - 1 : i + 1;
+    [ids[i], ids[j]] = [ids[j], ids[i]];
+    await api('/api/admin/providers/order', { method: 'PUT', body: { ids } });
+  } else return;
+  await providers();
+}
+
+async function testProvider(id) {
+  const out = $(`#test-${id}`);
+  out.innerHTML = '<span class="muted">测试中…</span>';
+  const r = await api(`/api/admin/providers/${id}/test`, { method: 'POST' });
+  out.innerHTML = r.ok
+    ? `<span class="pill ok">连通 ${r.ms}ms</span> ${r.missing.length ? `<span class="pill bad">接口里没有：${esc(r.missing.join(', '))}</span>` : ''} <span class="muted">可用生图模型：${esc(r.models.join(', ') || '（列表里没有）')}</span>`
+    : `<span class="pill bad">失败</span> <span class="muted">${esc(r.error)}</span>`;
+}
+
+function providerForm(p) {
+  const d = document.createElement('dialog');
+  d.innerHTML = `<form method="dialog" class="modal" style="width:min(520px,94vw)">
+    <h3>${p ? '编辑接口' : '添加接口'}</h3>
+    <label class="field"><span>名称</span><input class="input" name="name" value="${esc(p?.name || '')}" required maxlength="40"></label>
+    <label class="field"><span>接口地址（一般以 /v1 结尾）</span><input class="input" name="baseUrl" value="${esc(p?.baseUrl || '')}" placeholder="https://example.com/v1" required></label>
+    <label class="field"><span>密钥${p ? `（当前 ${esc(p.apiKey)}，留空不改）` : ''}</span><input class="input" name="apiKey" type="password" autocomplete="off" ${p ? '' : 'required'}></label>
+    <label class="field"><span>模型（多个用逗号分隔，轮流作为首选）</span><input class="input" name="models" value="${esc(p?.models || '')}" placeholder="gpt-image-2.6-flare,gpt-image-2.6-sunburst" required></label>
+    <label class="switch"><span>支持改图（/images/edits，参考图）</span><input type="checkbox" name="supportsEdit" ${p?.supportsEdit !== false ? 'checked' : ''}></label>
+    <div class="acts"><button class="btn ghost" value="no" formnovalidate>取消</button><button class="btn primary" value="yes">保存</button></div>
+  </form>`;
+  document.body.append(d);
+  const form = $('form', d);
+  form.addEventListener('submit', async (e) => {
+    if (e.submitter?.value !== 'yes') return;
+    e.preventDefault();
+    const f = new FormData(form);
+    const body = { name: f.get('name'), baseUrl: f.get('baseUrl'), models: f.get('models'), supportsEdit: f.get('supportsEdit') === 'on' };
+    if (f.get('apiKey')) body.apiKey = f.get('apiKey');
+    try {
+      if (p) await api(`/api/admin/providers/${p.id}`, { method: 'PUT', body });
+      else await api('/api/admin/providers', { method: 'POST', body });
+      d.close();
+      toast('已保存', 'ok');
+      await providers();
+    } catch (err) {
+      toastError(err);
+    }
+  });
+  d.addEventListener('close', () => d.remove());
+  d.showModal();
+}

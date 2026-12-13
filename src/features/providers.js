@@ -6,12 +6,54 @@ const UA = 'Mozilla/5.0 haowu-image';
 const GEN_TIMEOUT_MS = 300_000;
 const COOLDOWN_MS = 120_000;
 
-/**
- * 生图接口：后台配多组 OpenAI 兼容接口（每组可写多个模型），每个「接口 × 模型」算一个候选，
- * 按顺序尝试，失败就换下一个（和 article 一样）；刚失败过的候选冷却 2 分钟，排到最后。
- */
+function rotateAfter(items, index) {
+  const start = index + 1;
+  return [...items.slice(start), ...items.slice(0, start)];
+}
+
+// 每轮从每个接口取一个模型，避免某个接口的多个模型耗尽整张图的尝试次数。
+function interleave(groups) {
+  const rounds = [];
+  for (const group of groups) {
+    for (const [index, candidate] of group.entries()) (rounds[index] ??= []).push(candidate);
+  }
+  return rounds.flat();
+}
+
+function createRotation(cooldown) {
+  let lastProviderId;
+  const lastModels = new Map();
+
+  function modelsFor(provider) {
+    const models = [...new Set(provider.models.split(','))];
+    const index = models.indexOf(lastModels.get(provider.id));
+    return rotateAfter(models, index).map((model) => ({ provider, model, key: `${provider.id}:${model}` }));
+  }
+
+  return (providers) => {
+    const index = providers.findIndex((p) => p.id === lastProviderId);
+    const groups = rotateAfter(providers, index).map(modelsFor);
+    const nowMs = Date.now();
+    const cooling = (c) => cooldown.get(c.key) > nowMs;
+    const ordered = [
+      ...interleave(groups.map((group) => group.filter((c) => !cooling(c)))),
+      ...interleave(groups.map((group) => group.filter(cooling)))
+    ];
+    // 在首次异步请求前确定本张图的起点。后续重试不占下一张图的轮次。
+    const first = ordered[0];
+    if (first) {
+      lastProviderId = first.provider.id;
+      lastModels.set(lastProviderId, first.model);
+    }
+    return ordered;
+  };
+}
+
+/** 文生图和改图各自轮换，共享接口与模型组合的冷却状态。 */
 export function createProviders(db, { fetchImpl = fetch } = {}) {
   const cooldown = new Map();
+  const rotateText = createRotation(cooldown);
+  const rotateEdit = createRotation(cooldown);
 
   const list = () => db.prepare('SELECT * FROM providers ORDER BY sort, id').all();
   const get = (id) => db.prepare('SELECT * FROM providers WHERE id = ?').get(id);
@@ -33,17 +75,8 @@ export function createProviders(db, { fetchImpl = fetch } = {}) {
     };
   }
 
-  /** 候选列表；needEdit 时只要支持改图的接口 */
-  function candidates({ needEdit }) {
-    const out = [];
-    for (const p of list()) {
-      if (!p.enabled || (needEdit && !p.supports_edit)) continue;
-      for (const model of p.models.split(',')) out.push({ provider: p, model, key: `${p.id}:${model}` });
-    }
-    const t = Date.now();
-    const fresh = out.filter((c) => !(cooldown.get(c.key) > t));
-    const cooling = out.filter((c) => cooldown.get(c.key) > t);
-    return [...fresh, ...cooling];
+  function eligible(needEdit) {
+    return list().filter((p) => p.enabled && (!needEdit || p.supports_edit));
   }
 
   async function call(provider, path, init, timeoutMs = GEN_TIMEOUT_MS) {
@@ -95,7 +128,11 @@ export function createProviders(db, { fetchImpl = fetch } = {}) {
   }
 
   return {
-    candidates,
+    hasCandidates: ({ needEdit }) => eligible(needEdit).length > 0,
+    nextCandidates({ needEdit }) {
+      const rotate = needEdit ? rotateEdit : rotateText;
+      return rotate(eligible(needEdit));
+    },
     generateOnce,
     markFailed: (c) => cooldown.set(c.key, Date.now() + COOLDOWN_MS),
     markOk: (c) => cooldown.delete(c.key),

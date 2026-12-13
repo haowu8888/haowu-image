@@ -1,21 +1,23 @@
 import { readFileSync } from 'node:fs';
 import { tx } from '../db/connection.js';
-import { badRequest, conflict, notFound, tooManyRequests, unavailable } from '../shared/errors.js';
+import { AppError, badRequest, conflict, notFound, tooManyRequests, unavailable } from '../shared/errors.js';
 import { now, shortId } from '../shared/util.js';
 import { buildPrompt } from './prompts.js';
 
+const REFUND_INTERVAL_MS = 5 * 60_000;
 const MAX_PROMPT = 4000;
 const MAX_REFS = 4;
 const JOB_DEADLINE_MS = 12 * 60_000;
 
 /**
  * 生成任务：一张图一个任务。创建时逐张扣费（idemKey = gen:<任务ID>），进内存队列；
- * 工作循环按全站并发、每人并发取任务，候选接口逐个试，成功存图，全部失败就退费。
+ * 工作循环按全站并发、每人并发取任务，逐张轮换首选接口，成功存图，全部失败就退费。
  * 进程重启时把「生成中」的任务放回队列重跑，没退成的费用再退一次。
  */
 export function createJobs({ db, settings, providers, images, wallet, styles, log = console }) {
   const running = new Set();
   let refundTimer = null;
+  const refunding = new Set();
 
   const get = (id) => db.prepare('SELECT * FROM generations WHERE id = ? AND deleted_at IS NULL').get(id);
   const userById = (id) => db.prepare('SELECT * FROM users WHERE id = ?').get(id);
@@ -58,7 +60,7 @@ export function createJobs({ db, settings, providers, images, wallet, styles, lo
 
   async function create(user, input) {
     const v = validate(user, input);
-    if (!providers.candidates({ needEdit: v.refIds.length > 0 }).length) {
+    if (!providers.hasCandidates({ needEdit: v.refIds.length > 0 })) {
       throw unavailable(v.refIds.length ? '暂时没有可用的改图接口，请先不加参考图' : '生图服务还没配置好，请稍后再来', 'NO_PROVIDER');
     }
     checkQuota(user, v.count);
@@ -70,8 +72,8 @@ export function createJobs({ db, settings, providers, images, wallet, styles, lo
     const ids = [];
     tx(db, () => {
       const stmt = db.prepare(`
-        INSERT INTO generations (id, batch_id, user_id, mode, prompt, final_prompt, style_id, ratio, size, ref_ids, no_text, cost, is_public, remix_of, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO generations (id, batch_id, user_id, mode, prompt, final_prompt, style_id, ratio, size, ref_ids, no_text, cost, is_public, remix_of, created_at, status, error)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'failed', '扣费中')
       `);
       for (let i = 0; i < v.count; i += 1) {
         const id = shortId(12);
@@ -80,33 +82,40 @@ export function createJobs({ db, settings, providers, images, wallet, styles, lo
         ids.push(id);
       }
     });
-    // 扣费放在事务外（要调通行证）；先把任务记成 failed 占位，扣成功才放进队列，扣失败把已扣的退掉
-    db.prepare(`UPDATE generations SET status = 'failed', error = '扣费中' WHERE batch_id = ?`).run(batchId);
-    let balance;
-    const charged = [];
-    try {
-      for (const id of ids) {
-        balance = await wallet.consume(user, cost, `gen:${id}`, `生成图片 ${id}`);
-        db.prepare("UPDATE generations SET charged = 1 WHERE id = ?").run(id);
-        charged.push(id);
-      }
-    } catch (err) {
-      for (const id of charged) {
-        try {
-          balance = await wallet.refund(user, `gen:${id}`);
-          db.prepare('UPDATE generations SET refunded = 1 WHERE id = ?').run(id);
-        } catch (refundErr) {
-          log.error?.(`退费失败 ${id}：${refundErr.message}`);
-        }
-      }
-      // 没扣到费的任务直接删掉（没出图、没花钱）；扣了但没退成的留着，由定时退费补
-      db.prepare('DELETE FROM generations WHERE batch_id = ? AND (charged = 0 OR refunded = 1)').run(batchId);
-      throw err;
-    }
+    const balance = await chargeBatch(user, { batchId, ids, cost });
     db.prepare(`UPDATE generations SET status = 'queued', error = '' WHERE batch_id = ?`).run(batchId);
     if (v.remixOf) db.prepare('UPDATE generations SET remixes = remixes + 1 WHERE id = ?').run(v.remixOf);
     kick();
     return { batchId, ids, balance };
+  }
+
+  async function chargeBatch(user, { batchId, ids, cost }) {
+    let balance;
+    try {
+      for (const id of ids) {
+        balance = await wallet.consume(user, cost, `gen:${id}`, `生成图片 ${id}`);
+        db.prepare('UPDATE generations SET charged = 1 WHERE id = ?').run(id);
+      }
+      return balance;
+    } catch (err) {
+      // 先持久化批次取消，再发起远程退款，保证中途重启也能补退。
+      cancelCharging(batchId);
+      for (const id of ids) await refund(id);
+      const pending = db.prepare('SELECT 1 FROM generations WHERE batch_id = ? AND refunded = 0').get(batchId);
+      db.prepare('DELETE FROM generations WHERE batch_id = ? AND refunded = 1').run(batchId);
+      if (!(err instanceof AppError)) throw err;
+      const current = userById(user.id).balance;
+      const reason = err.code === 'INSUFFICIENT_POINTS' ? `积分不够，本次需要 ${cost * ids.length} 积分，余额 ${current}` : err.message;
+      const note = pending ? '，已扣积分正在退回' : '';
+      throw new AppError(err.status, err.code, reason + note, { ...err.extra, need: cost * ids.length, balance: current, refundPending: !!pending });
+    }
+  }
+
+  function cancelCharging(batchId) {
+    tx(db, () => {
+      db.prepare("DELETE FROM generations WHERE batch_id = ? AND error = '扣费中' AND (charged = 0 OR refunded = 1 OR cost = 0)").run(batchId);
+      db.prepare("UPDATE generations SET error = '批次扣费未完成', is_public = 0 WHERE batch_id = ? AND error = '扣费中'").run(batchId);
+    });
   }
 
   /** 取下一个能跑的任务：最早排队、且这个用户没超过每人并发 */
@@ -143,11 +152,11 @@ export function createJobs({ db, settings, providers, images, wallet, styles, lo
     } catch {
       return fail(job, '参考图文件丢失，请重新上传');
     }
-    const list = providers.candidates({ needEdit: refs.length > 0 }).slice(0, limits.maxAttempts);
-    let lastError = '没有可用的生图接口';
+    const list = providers.nextCandidates({ needEdit: refs.length > 0 }).slice(0, limits.maxAttempts);
+    const errors = [];
     for (const c of list) {
       if (Date.now() - started > JOB_DEADLINE_MS) {
-        lastError = '生成超时';
+        errors.push('生成超时');
         break;
       }
       if (!get(job.id)) return; // 用户在生成中删了
@@ -168,30 +177,34 @@ export function createJobs({ db, settings, providers, images, wallet, styles, lo
         if (!get(job.id)) images.removeGenerated(job.id);
         return;
       } catch (err) {
-        lastError = err.name === 'TimeoutError' ? '接口超时' : err.message;
+        const reason = err.name === 'TimeoutError' ? '接口超时' : err.message;
+        errors.push(reason);
         providers.markFailed(c);
         db.prepare('INSERT INTO attempts (generation_id, provider_id, provider, model, ok, ms, error, created_at) VALUES (?, ?, ?, ?, 0, ?, ?, ?)')
-          .run(job.id, c.provider.id, host, c.model, Date.now() - t, lastError.slice(0, 500), now());
-        log.warn?.(`任务 ${job.id} ${host} ${c.model} 失败：${lastError.slice(0, 200)}`);
+          .run(job.id, c.provider.id, host, c.model, Date.now() - t, reason.slice(0, 500), now());
+        log.warn?.(`任务 ${job.id} ${host} ${c.model} 失败：${reason.slice(0, 200)}`);
       }
     }
-    return fail(job, lastError);
+    return fail(job, generationError(errors));
   }
 
   async function fail(job, error) {
     db.prepare("UPDATE generations SET status = 'failed', error = ?, finished_at = ?, duration_ms = ? WHERE id = ?")
-      .run(friendly(error), now(), job.started_at ? Date.now() - Date.parse(job.started_at) : null, job.id);
+      .run(error, now(), job.started_at ? Date.now() - Date.parse(job.started_at) : null, job.id);
     await refund(job.id);
   }
 
   async function refund(id) {
     const job = db.prepare('SELECT * FROM generations WHERE id = ?').get(id);
-    if (!job || !job.charged || job.refunded || job.cost <= 0) return;
+    if (!job || !job.charged || job.refunded || job.cost <= 0 || refunding.has(id)) return;
+    refunding.add(id);
     try {
       await wallet.refund(userById(job.user_id), `gen:${id}`);
       db.prepare('UPDATE generations SET refunded = 1 WHERE id = ?').run(id);
     } catch (err) {
       log.error?.(`退费失败 ${id}：${err.message}（稍后重试）`);
+    } finally {
+      refunding.delete(id);
     }
   }
 
@@ -212,11 +225,13 @@ export function createJobs({ db, settings, providers, images, wallet, styles, lo
       // 上次进程退出时还在生成的，放回队列重跑（费用已扣过，不再扣）
       const n = db.prepare("UPDATE generations SET status = 'queued', started_at = NULL WHERE status = 'running'").run().changes;
       if (n) log.info?.(`${n} 个中断的任务重新排队`);
-      // 扣费中途进程退出：扣了的放回队列，没扣的删掉
-      db.prepare("UPDATE generations SET status = 'queued', error = '' WHERE error = '扣费中' AND charged = 1 AND refunded = 0").run();
-      db.prepare("DELETE FROM generations WHERE error = '扣费中' AND charged = 0").run();
+      // 只有整批扣费完成且明确入队的任务可以出图，旧版滞留的扣费记录也按取消处理。
+      const interrupted = db.prepare("SELECT DISTINCT batch_id FROM generations WHERE error = '扣费中'").all();
+      for (const { batch_id } of interrupted) cancelCharging(batch_id);
       kick();
-      refundTimer = setInterval(() => retryRefunds().catch(() => {}), 5 * 60_000);
+      const retry = () => retryRefunds().catch((err) => log.error?.(`补退任务异常：${err.message}`));
+      retry();
+      refundTimer = setInterval(retry, REFUND_INTERVAL_MS);
       refundTimer.unref();
     },
     stop() {
@@ -243,13 +258,11 @@ export function createJobs({ db, settings, providers, images, wallet, styles, lo
   };
 }
 
-/** 把接口原始报错翻成用户看得懂的话（原文留在 attempts 表给后台看） */
-function friendly(error) {
-  const e = String(error || '');
-  if (/safety|moderation|content[_ ]policy|violat|sensitive|nsfw|inappropriate|审核|违规|敏感/i.test(e)) {
-    return '内容没通过安全审核，换个说法再试（积分已退回）';
+/** 所有尝试都失败时，按原因给提示，避免轮换顺序改变用户看到的错误。 */
+function generationError(errors) {
+  if (errors.some((e) => /safety|moderation|content[_ ]policy|violat|sensitive|nsfw|inappropriate|审核|违规|敏感/i.test(e))) {
+    return '内容没通过安全审核，换个说法再试';
   }
-  if (/超时|timeout/i.test(e)) return '生图接口太忙，超时了（积分已退回）';
-  if (e === '已删除' || e.startsWith('参考图')) return e;
-  return '生成失败，所有接口都没出图（积分已退回）';
+  if (errors.some((e) => /超时|timeout/i.test(e))) return '生图接口太忙，超时了';
+  return '生成失败，所有接口都没出图';
 }

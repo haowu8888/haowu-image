@@ -126,9 +126,26 @@ export const icons = {
   remix: I('<path d="M4 7h11l-3-3M20 17H9l3 3"/><path d="M15 7a5 5 0 015 5M9 17a5 5 0 01-5-5"/>')
 };
 
+function syncAccount(id) {
+  const key = 'xy-session-owner';
+  const owner = String(id ?? 'guest');
+  try {
+    localStorage.setItem(key, owner);
+  } catch (error) {
+    console.error('无法同步标签页账号状态', error);
+  }
+  window.addEventListener('storage', (event) => {
+    if (event.key === key && event.newValue !== owner) location.reload();
+  });
+  window.addEventListener('pageshow', (event) => {
+    if (event.persisted) location.reload();
+  });
+}
+
 /** 顶栏：品牌、导航、积分、头像菜单。me 来自 /api/me */
 export function renderTopbar(me, active) {
   const bar = $('#topbar');
+  syncAccount(me.user?.id);
   const u = me.user;
   const right = u
     ? `<a class="points" href="${esc(me.pass?.shopUrl || '#')}" ${me.pass ? 'target="_blank" rel="noopener"' : ''} title="积分余额，点击购买">${icons.sparkle.replace('<svg', '<svg width="14" height="14"')}<span id="balance">${u.balance}</span></a>
@@ -154,8 +171,12 @@ export function renderTopbar(me, active) {
       if (!menu.contains(e.target)) menu.hidden = true;
     });
     $('#logout').onclick = async () => {
-      await api('/auth/logout', { method: 'POST' }).catch(() => {});
-      location.href = '/';
+      try {
+        await api('/auth/logout', { method: 'POST' });
+        location.replace('/');
+      } catch (error) {
+        toastError(error);
+      }
     };
   } else {
     $('#login').onclick = () => login(me);
@@ -194,22 +215,11 @@ export async function login(me) {
   }
 }
 
-/** 风格卡没封面时的底色 */
-export const STYLE_SWATCH = {
-  none: 'linear-gradient(135deg,#2a2622,#1a1715)',
-  magazine: 'linear-gradient(135deg,#ff6a3d,#7a1fa2 70%,#1b0f2e)',
-  photo: 'linear-gradient(135deg,#8a7a68,#3b342c 60%,#191512)',
-  cinematic: 'linear-gradient(135deg,#0f4c5c,#e36414 80%)',
-  anime: 'linear-gradient(135deg,#ffafcc,#a2d2ff)',
-  '3d': 'linear-gradient(135deg,#ffd166,#06d6a0 60%,#118ab2)',
-  ink: 'linear-gradient(135deg,#e8e4da,#7d8a85 60%,#2b2f2e)',
-  watercolor: 'linear-gradient(135deg,#bde0fe,#ffc8dd 50%,#fefae0)',
-  cyberpunk: 'linear-gradient(135deg,#ff00a0,#3a0ca3 50%,#00f5d4)',
-  flat: 'linear-gradient(135deg,#f4a261,#2a9d8f 60%,#264653)',
-  poster: 'linear-gradient(135deg,#e63946,#f1faee 50%,#1d3557)',
-  infographic: 'linear-gradient(135deg,#f8f9fa,#ced4da 50%,#495057)'
-};
-export const swatchFor = (id) => STYLE_SWATCH[id] || 'linear-gradient(135deg,#3a2f28,#1a1512)';
+export function styleArt(style) {
+  if (style.cover) return `<img src="${esc(style.cover)}" alt="" loading="lazy">`;
+  if (style.id === 'none') return '<i class="blank-style" aria-hidden="true"></i>';
+  return `<i class="custom-style" aria-hidden="true">${esc(style.name.slice(0, 1))}</i>`;
+}
 
 export function ratioIcon(id, max = 16) {
   const [w, h] = id.split(':').map(Number);

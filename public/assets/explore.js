@@ -32,19 +32,30 @@ function pick(e, key) {
 }
 
 async function load(more = false) {
-  state.loading = true;
+  if (more && state.loading) return;
+  const request = Symbol();
+  state.loading = request;
+  $('#more').hidden = true;
   try {
     const q = new URLSearchParams({ sort: state.sort });
     if (state.style) q.set('style', state.style);
     if (more && state.next !== null) q.set('cursor', state.next);
     const r = await api(`/api/gallery?${q}`);
+    if (state.loading !== request) return;
     state.items = more ? state.items.concat(r.items) : r.items;
     state.next = r.next;
     render(more ? r.items : null);
   } catch (err) {
-    toastError(err);
+    if (state.loading !== request) return;
+    if (more) {
+      $('#more').hidden = false;
+      return toastError(err);
+    }
+    state.next = null;
+    $('#grid').innerHTML = `<div class="empty"><b>作品加载失败</b>${esc(err.message)}
+      <button class="btn sm" type="button" data-retry>重新加载</button></div>`;
   } finally {
-    state.loading = false;
+    if (state.loading === request) state.loading = false;
   }
 }
 
@@ -56,15 +67,24 @@ function cardHtml(g) {
   </button>`;
 }
 
+function emptyGallery() {
+  if (state.style || state.sort !== 'new') {
+    const title = state.sort === 'featured' && !state.style ? '还没有精选作品' : '没有符合条件的作品';
+    return `<div class="empty"><b>${title}</b><a class="btn" href="/explore">查看全部最新作品</a></div>`;
+  }
+  return `<div class="empty"><b>广场还空着</b>创作时开启「公开到广场」，就能在这里展示你的作品。
+    <a class="btn primary" href="/">去创作</a></div>`;
+}
+
 function render(appended) {
   const grid = $('#grid');
   if (appended) grid.insertAdjacentHTML('beforeend', appended.map(cardHtml).join(''));
-  else grid.innerHTML = state.items.map(cardHtml).join('')
-    || `<div class="empty" style="column-span:all"><b>${state.sort === 'featured' ? '还没有精选作品' : '这里还空着'}</b>在创作台生成时打开「出图后公开到广场」，作品就会出现在这里。</div>`;
+  else grid.innerHTML = state.items.map(cardHtml).join('') || emptyGallery();
   $('#more').hidden = state.next === null;
 }
 
 $('#grid').addEventListener('click', (e) => {
+  if (e.target.closest('[data-retry]')) return load();
   const card = e.target.closest('.card');
   if (card) openById(card.dataset.id);
 });

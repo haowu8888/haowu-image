@@ -1,14 +1,12 @@
-// 后台：概览、生图接口、风格、价格与规则（含文本模型）、作品审核、用户。#分栏 切换
-import { $, $$, api, confirmDialog, esc, formatTime, promptDialog, renderTopbar, swatchFor, toast, toastError } from './ui.js';
+import { providers } from './admin-providers.js';
+import { $, $$, api, confirmDialog, esc, formatTime, promptDialog, renderTopbar, styleArt, toast, toastError } from './ui.js';
 
 const view = $('#view');
-let me;
 const VIEWS = { overview, providers, styles, settings, works, users };
-
 init().catch(toastError);
 
 async function init() {
-  me = await api('/api/me');
+  const me = await api('/api/me');
   renderTopbar(me, '');
   if (me.user?.role !== 'admin') {
     view.innerHTML = '<div class="empty"><b>没有权限</b>后台只对管理员开放。</div>';
@@ -55,111 +53,15 @@ async function overview() {
     </div>`;
 }
 
-// ---------- 生图接口 ----------
-async function providers() {
-  const { items } = await api('/api/admin/providers');
-  view.innerHTML = `
-    <h2>生图接口 <small>OpenAI 兼容格式；从上到下依次尝试，失败自动换下一个，刚失败的冷却 2 分钟</small></h2>
-    <div class="toolbar"><button class="btn primary" id="addProv">添加接口</button></div>
-    <div class="prov">${items.map((p, i) => `
-      <div class="prov-row" data-id="${p.id}">
-        <div class="order"><button data-up="${i}" ${i === 0 ? 'disabled' : ''} aria-label="上移">▲</button><button data-down="${i}" ${i === items.length - 1 ? 'disabled' : ''} aria-label="下移">▼</button></div>
-        <div>
-          <div class="nm">${esc(p.name)} ${p.enabled ? '<span class="pill ok">启用</span>' : '<span class="pill">停用</span>'} ${p.supportsEdit ? '<span class="pill">可改图</span>' : ''}
-            ${p.cooling.length ? `<span class="pill warn">冷却中：${esc(p.cooling.join(', '))}</span>` : ''}</div>
-          <div class="sub">${esc(p.baseUrl)} · 密钥 ${esc(p.apiKey)}</div>
-          <div class="sub">模型：${esc(p.models.split(',').join(' → '))}</div>
-          <div class="test-out" id="test-${p.id}"></div>
-        </div>
-        <div class="toolbar">
-          <button class="btn sm" data-test="${p.id}">测试连接</button>
-          <button class="btn sm" data-edit="${p.id}">编辑</button>
-          <button class="btn sm" data-toggle="${p.id}">${p.enabled ? '停用' : '启用'}</button>
-          <button class="btn sm danger" data-del="${p.id}">删除</button>
-        </div>
-      </div>`).join('') || '<div class="empty"><b>还没有接口</b>添加一个 OpenAI 兼容的生图接口（/v1/images/generations），或用 scripts/import-env.js 从 article 配置导入。</div>'}
-    </div>`;
-  $('#addProv').onclick = () => providerForm();
-  view.onclick = async (e) => {
-    const t = e.target.closest('button');
-    if (!t) return;
-    const d = t.dataset;
-    try {
-      if (d.test) {
-        const out = $(`#test-${d.test}`);
-        out.innerHTML = '<span class="muted">测试中…</span>';
-        const r = await api(`/api/admin/providers/${d.test}/test`, { method: 'POST' });
-        out.innerHTML = r.ok
-          ? `<span class="pill ok">连通 ${r.ms}ms</span> ${r.missing.length ? `<span class="pill bad">接口里没有：${esc(r.missing.join(', '))}</span>` : ''} <span class="muted">可用生图模型：${esc(r.models.join(', ') || '（列表里没有）')}</span>`
-          : `<span class="pill bad">失败</span> <span class="muted">${esc(r.error)}</span>`;
-      }
-      if (d.edit) providerForm(items.find((p) => p.id === Number(d.edit)));
-      if (d.toggle) {
-        const p = items.find((x) => x.id === Number(d.toggle));
-        await api(`/api/admin/providers/${p.id}`, { method: 'PUT', body: { enabled: !p.enabled } });
-        providers();
-      }
-      if (d.del) {
-        if (!(await confirmDialog({ title: '删除这个接口？', ok: '删除', danger: true }))) return;
-        await api(`/api/admin/providers/${d.del}`, { method: 'DELETE' });
-        providers();
-      }
-      if (d.up !== undefined || d.down !== undefined) {
-        const ids = items.map((p) => p.id);
-        const i = Number(d.up ?? d.down);
-        const j = d.up !== undefined ? i - 1 : i + 1;
-        [ids[i], ids[j]] = [ids[j], ids[i]];
-        await api('/api/admin/providers/order', { method: 'PUT', body: { ids } });
-        providers();
-      }
-    } catch (err) {
-      toastError(err);
-    }
-  };
-}
-
-function providerForm(p) {
-  const d = document.createElement('dialog');
-  d.innerHTML = `<form method="dialog" class="modal" style="width:min(520px,94vw)">
-    <h3>${p ? '编辑接口' : '添加接口'}</h3>
-    <label class="field"><span>名称</span><input class="input" name="name" value="${esc(p?.name || '')}" required maxlength="40"></label>
-    <label class="field"><span>接口地址（一般以 /v1 结尾）</span><input class="input" name="baseUrl" value="${esc(p?.baseUrl || '')}" placeholder="https://example.com/v1" required></label>
-    <label class="field"><span>密钥${p ? `（当前 ${esc(p.apiKey)}，留空不改）` : ''}</span><input class="input" name="apiKey" type="password" autocomplete="off" ${p ? '' : 'required'}></label>
-    <label class="field"><span>模型（多个用逗号分隔，按顺序尝试）</span><input class="input" name="models" value="${esc(p?.models || '')}" placeholder="gpt-image-2.6-flare,gpt-image-2.6-sunburst" required></label>
-    <label class="switch"><span>支持改图（/images/edits，参考图）</span><input type="checkbox" name="supportsEdit" ${p?.supportsEdit !== false ? 'checked' : ''}></label>
-    <div class="acts"><button class="btn ghost" value="no" formnovalidate>取消</button><button class="btn primary" value="yes">保存</button></div>
-  </form>`;
-  document.body.append(d);
-  const form = $('form', d);
-  form.addEventListener('submit', async (e) => {
-    if (e.submitter?.value !== 'yes') return;
-    e.preventDefault();
-    const f = new FormData(form);
-    const body = { name: f.get('name'), baseUrl: f.get('baseUrl'), models: f.get('models'), supportsEdit: f.get('supportsEdit') === 'on' };
-    if (f.get('apiKey')) body.apiKey = f.get('apiKey');
-    try {
-      if (p) await api(`/api/admin/providers/${p.id}`, { method: 'PUT', body });
-      else await api('/api/admin/providers', { method: 'POST', body });
-      d.close();
-      toast('已保存', 'ok');
-      providers();
-    } catch (err) {
-      toastError(err);
-    }
-  });
-  d.addEventListener('close', () => d.remove());
-  d.showModal();
-}
-
 // ---------- 风格 ----------
 async function styles() {
   const { items } = await api('/api/admin/styles');
   view.innerHTML = `
-    <h2>风格 <small>选了风格，会把「风格提示词」接在用户描述后面；封面填一张作品 ID</small></h2>
+    <h2>风格 <small>可指定一张公开作品作封面。留空时优先展示同风格精选，其次展示内置示例。</small></h2>
     <div class="toolbar"><button class="btn primary" id="addStyle">新增风格</button></div>
     <div class="prov">${items.map((s) => `
       <div class="style-row">
-        <div class="cv">${s.cover ? `<img src="${esc(s.cover)}" alt="">` : `<i style="background:${swatchFor(s.id)}"></i>`}</div>
+        <div class="cv">${styleArt(s)}</div>
         <div>
           <div class="nm" style="font-weight:600">${esc(s.name)} <span class="pill">${esc(s.id)}</span> <span class="pill">排序 ${s.sort}</span> ${s.enabled ? '' : '<span class="pill">已下架</span>'}</div>
           <div class="sub" style="font-size:12px;color:var(--muted)">${esc(s.description)}</div>
@@ -192,7 +94,7 @@ function styleForm(s) {
       ${s ? '' : '<label class="field"><span>ID（小写字母数字，可留空）</span><input class="input" name="id" maxlength="24"></label>'}
       <label class="field"><span>名称（≤12 字）</span><input class="input" name="name" value="${esc(s?.name || '')}" required maxlength="12"></label>
       <label class="field"><span>排序（小的在前）</span><input class="input" name="sort" type="number" value="${s?.sort ?? 100}"></label>
-      <label class="field"><span>封面作品 ID</span><input class="input" name="coverId" value="${esc(s?.coverId || '')}"></label>
+      <label class="field"><span>公开作品 ID（可留空）</span><input class="input" name="coverId" value="${esc(s?.coverId || '')}"></label>
     </div>
     <label class="field"><span>一句话说明（≤40 字）</span><input class="input" name="description" value="${esc(s?.description || '')}" maxlength="40"></label>
     <label class="field"><span>风格提示词（接在用户描述后面，英文效果更稳）</span><textarea class="textarea" name="prompt" rows="6" maxlength="2000">${esc(s?.prompt || '')}</textarea></label>
@@ -245,7 +147,7 @@ async function settings() {
         <label class="field"><span>每人排队上限</span><input class="input" name="maxPending" type="number" value="${L.maxPending}"></label>
         <label class="field"><span>一次最多张数</span><input class="input" name="maxBatch" type="number" value="${L.maxBatch}"></label>
         <label class="field"><span>每人每天上限</span><input class="input" name="dailyPerUser" type="number" value="${L.dailyPerUser}"></label>
-        <label class="field"><span>每张最多尝试接口数</span><input class="input" name="maxAttempts" type="number" value="${L.maxAttempts}"></label>
+        <label class="field"><span>每张最多尝试次数（含切换模型）</span><input class="input" name="maxAttempts" type="number" value="${L.maxAttempts}"></label>
       </div>
       <button class="btn primary">保存限额</button>
     </form>

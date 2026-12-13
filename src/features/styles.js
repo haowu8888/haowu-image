@@ -2,12 +2,32 @@ import { badRequest, notFound } from '../shared/errors.js';
 import { audit, now } from '../shared/util.js';
 import { DEFAULT_STYLES } from './prompts.js';
 
+const BUILTIN_COVERS = new Set(DEFAULT_STYLES.filter((s) => s.id !== 'none').map((s) => s.id));
+const PUBLIC_IMAGE = "is_public = 1 AND hidden = 0 AND status = 'done' AND deleted_at IS NULL";
+
+function coverUrl(style) {
+  if (style.image_id) return `/img/${style.image_id}/t`;
+  return BUILTIN_COVERS.has(style.id) ? `/assets/covers/${style.id}.webp` : null;
+}
+
+function listStyles(db, publicOnly) {
+  // 每次读取都核对公开状态。手选封面优先，其次取该风格最近公开的精选作品。
+  return db.prepare(`
+    SELECT s.*, COALESCE(
+      (SELECT id FROM generations WHERE id = s.cover_id AND ${PUBLIC_IMAGE}),
+      (SELECT id FROM generations WHERE style_id = s.id AND featured = 1 AND ${PUBLIC_IMAGE}
+       ORDER BY published_at DESC, id LIMIT 1)
+    ) AS image_id FROM styles s
+    ${publicOnly ? 'WHERE s.enabled = 1' : ''} ORDER BY s.sort, s.created_at
+  `).all();
+}
+
 /** 风格预设：名称 + 追加到提示词后面的一段风格描述，后台可增删改排序、可选一张作品当封面 */
 export function createStyles(db) {
   const get = (id) => db.prepare('SELECT * FROM styles WHERE id = ?').get(id);
   const view = (s) => ({
     id: s.id, name: s.name, description: s.description, prompt: s.prompt, sort: s.sort, enabled: Boolean(s.enabled),
-    cover: s.cover_id ? `/img/${s.cover_id}/t` : null, coverId: s.cover_id
+    cover: coverUrl(s), coverId: s.cover_id
   });
 
   function validate(input, old) {
@@ -16,9 +36,9 @@ export function createStyles(db) {
     const description = String(input.description ?? old?.description ?? '').trim().slice(0, 40);
     const prompt = String(input.prompt ?? old?.prompt ?? '').trim();
     if (prompt.length > 2000) throw badRequest('风格提示词最多 2000 字');
-    let coverId = input.coverId === undefined ? old?.cover_id ?? null : (String(input.coverId || '').trim() || null);
-    if (coverId && !db.prepare("SELECT 1 FROM generations WHERE id = ? AND status = 'done' AND deleted_at IS NULL").get(coverId)) {
-      throw badRequest('封面作品 ID 不存在或还没出图');
+    const coverId = input.coverId === undefined ? old?.cover_id ?? null : (String(input.coverId || '').trim() || null);
+    if (coverId && !db.prepare(`SELECT 1 FROM generations WHERE id = ? AND ${PUBLIC_IMAGE}`).get(coverId)) {
+      throw badRequest('封面必须是广场上可见的公开作品');
     }
     return {
       name, description, prompt, coverId,
@@ -37,10 +57,10 @@ export function createStyles(db) {
     },
     /** 前台：只给启用的，且不给风格提示词原文 */
     listPublic() {
-      return db.prepare('SELECT * FROM styles WHERE enabled = 1 ORDER BY sort, created_at').all()
-        .map((s) => ({ id: s.id, name: s.name, description: s.description, cover: s.cover_id ? `/img/${s.cover_id}/t` : null }));
+      return listStyles(db, true)
+        .map((s) => ({ id: s.id, name: s.name, description: s.description, cover: coverUrl(s) }));
     },
-    listAll: () => db.prepare('SELECT * FROM styles ORDER BY sort, created_at').all().map(view),
+    listAll: () => listStyles(db, false).map(view),
     create(input, adminId) {
       const v = validate(input);
       const id = String(input.id || '').trim() || `s${Date.now().toString(36)}`;

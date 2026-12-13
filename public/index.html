@@ -7,6 +7,7 @@
   <meta name="description" content="写一句话，显影成画面。AI 图片生成，支持参考图改图、风格预设和提示词优化。">
   <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/assets/app.css">
+  <link rel="stylesheet" href="/assets/studio.css">
 </head>
 <body>
   <header class="topbar" id="topbar"></header>
@@ -28,10 +29,11 @@
           <div class="sec-title"><b>参考图</b><span>可选，最多 4 张</span></div>
           <div class="refs" id="refs"></div>
           <input type="file" id="file" accept="image/png,image/jpeg,image/webp" multiple hidden>
-          <div class="hint">加了参考图就是「改图」：按你的描述修改、换风格或延续人物形象。也可以直接粘贴图片。</div>
         </section>
         <section>
-          <div class="sec-title"><b>风格</b></div>
+          <div class="sec-title"><b>风格</b>
+            <button id="showStyles" type="button" aria-controls="styles" aria-expanded="false" hidden></button>
+          </div>
           <div class="styles" id="styles"></div>
           <div class="style-desc" id="styleDesc"></div>
         </section>
@@ -43,14 +45,14 @@
           <div class="sec-title"><b>张数</b></div>
           <div class="seg" id="counts"></div>
         </section>
-        <section style="display:grid;gap:12px">
-          <label class="switch"><span>画面里不要文字和水印</span><input type="checkbox" id="noText"></label>
-          <label class="switch"><span>出图后公开到广场</span><input type="checkbox" id="isPublic"></label>
-        </section>
+        <label class="switch"><span>画面里不要文字和水印</span><input type="checkbox" id="noText"></label>
       </div>
       <div class="composer-foot">
-        <button class="btn primary go" id="go" type="button"></button>
-        <div class="foot-note"><span id="costNote"></span><a id="buy" target="_blank" rel="noopener" hidden>购买积分</a></div>
+        <div class="foot-note">
+          <label class="switch publish"><input type="checkbox" id="isPublic" autocomplete="off" aria-label="出图后公开到广场"><span>公开到广场</span></label>
+          <span id="visibility" aria-live="polite">仅自己可见</span><span id="costNote"></span><a id="buy" target="_blank" rel="noopener" hidden>购买积分</a>
+        </div>
+        <button class="btn primary go" id="go" type="button" aria-describedby="visibility" disabled>显影</button>
       </div>
     </aside>
     <section class="feed" id="feed" aria-live="polite"></section>

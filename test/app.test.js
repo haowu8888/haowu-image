@@ -82,18 +82,57 @@ async function waitFor(c, id) {
   throw new Error('任务没结束');
 }
 
-function addProvider(db, baseUrl, models, sort) {
-  db.prepare("INSERT INTO providers (name, base_url, api_key, models, sort, created_at, updated_at) VALUES (?, ?, 'k', ?, ?, '', '')")
-    .run(baseUrl, baseUrl, models, sort);
+function addProvider(db, baseUrl, models) {
+  db.prepare("INSERT INTO providers (name, base_url, api_key, models, created_at, updated_at) VALUES (?, ?, 'k', ?, '', '')")
+    .run(baseUrl, baseUrl, models);
 }
+
+test('并发批次逐张轮换接口和模型，下一批接着轮换', async (t) => {
+  const calls = [];
+  const app = await startApp({}, fakeImageFetch(calls));
+  t.after(() => app.close());
+  addProvider(app.db, 'https://good.test/a', 'a1,a2');
+  addProvider(app.db, 'https://good.test/b', 'b1');
+  addProvider(app.db, 'https://good.test/c', 'c1');
+  const c = client(app.base);
+  await c.login('round-robin@x.test');
+  for (const count of [4, 2]) {
+    const r = await c.post('/api/generations', { prompt: '山间日出', count });
+    assert.equal(r.status, 201);
+    const done = await Promise.all(r.data.items.map(({ id }) => waitFor(c, id)));
+    assert.ok(done.every((item) => item.status === 'done'));
+  }
+  assert.deepEqual(calls.map(({ body }) => JSON.parse(body).model), ['a1', 'b1', 'c1', 'a2', 'b1', 'c1']);
+});
+
+test('限制为一次尝试时，首张失败退款，下一张从另一个接口开始', async (t) => {
+  const calls = [];
+  const app = await startApp({}, fakeImageFetch(calls));
+  t.after(() => app.close());
+  addProvider(app.db, 'https://bad.test/v1', 'a1,a2');
+  addProvider(app.db, 'https://good.test/v1', 'b1');
+  const admin = client(app.base);
+  await admin.login('admin@x.test');
+  const { limits } = (await admin.get('/api/admin/settings')).data;
+  const result = await admin.req('PUT', '/api/admin/settings', { limits: { ...limits, maxAttempts: 1 } });
+  assert.equal(result.status, 200);
+  const submit = async () => {
+    const r = await admin.post('/api/generations', { prompt: '星空' });
+    assert.equal(r.status, 201);
+    return waitFor(admin, r.data.items[0].id);
+  };
+  assert.equal((await submit()).refunded, true);
+  assert.equal((await submit()).status, 'done');
+  assert.deepEqual(calls.map(({ body }) => JSON.parse(body).model), ['a1', 'b1']);
+});
 
 describe('本地钱包模式', () => {
   let t;
   const calls = [];
   before(async () => {
     t = await startApp({}, fakeImageFetch(calls));
-    addProvider(t.db, 'https://bad.test/v1', 'm1', 0);
-    addProvider(t.db, 'https://good.test/v1', 'img-1', 1);
+    addProvider(t.db, 'https://bad.test/v1', 'm1');
+    addProvider(t.db, 'https://good.test/v1', 'img-1');
   });
   after(() => t.close());
 
@@ -175,8 +214,8 @@ describe('全部接口失败', () => {
   let t;
   before(async () => {
     t = await startApp({}, fakeImageFetch([]));
-    addProvider(t.db, 'https://bad.test/v1', 'm1,m2', 0);
-    addProvider(t.db, 'https://unsafe.test/v1', 'm3', 1);
+    addProvider(t.db, 'https://bad.test/v1', 'm1,m2');
+    addProvider(t.db, 'https://unsafe.test/v1', 'm3');
   });
   after(() => t.close());
 
@@ -186,9 +225,11 @@ describe('全部接口失败', () => {
     const r = await c.post('/api/generations', { prompt: 'x', count: 2 });
     assert.equal(r.data.balance, 46);
     const g = await waitFor(c, r.data.items[0].id);
-    await waitFor(c, r.data.items[1].id);
+    const second = await waitFor(c, r.data.items[1].id);
     assert.equal(g.status, 'failed');
     assert.match(g.error, /安全审核/);
+    assert.equal(second.error, g.error);
+    assert.equal(second.refunded, true);
     assert.equal(g.refunded, true);
     assert.equal(t.db.prepare("SELECT balance FROM users WHERE email = 'd@x.test'").get().balance, 50);
   });
@@ -217,7 +258,7 @@ describe('通行证模式', () => {
       return Response.json({ error: { message: 'no' } }, { status: 404 });
     };
     t = await startApp({ PASS_URL: 'https://pass.test', PASS_CLIENT_ID: 'image', PASS_CLIENT_SECRET: 's3cret' }, fetchImpl);
-    addProvider(t.db, 'https://good.test/v1', 'img-1', 0);
+    addProvider(t.db, 'https://good.test/v1', 'img-1');
   });
   after(() => t.close());
 
