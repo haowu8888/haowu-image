@@ -158,7 +158,7 @@ function extractImageSource(data) {
 function shouldFallbackToChat(err) {
   if (!err) return false;
   if ([404, 405, 501].includes(err.status)) return true;
-  if (err.status === 400 && /(unsupported endpoint|not support.*images|use \/v1\/chat\/completions|chat\/completions|unknown url|invalid url|route not found|endpoint not found|image generation is disabled)/i.test(err.message)) {
+  if ([400, 503].includes(err.status) && /(unsupported endpoint|not support.*images|only supported on.*chat|use \/v1\/chat\/completions|chat\/completions|unknown url|invalid url|route not found|endpoint not found|image generation is disabled)/i.test(err.message)) {
     return true;
   }
   return false;
@@ -215,6 +215,10 @@ function createRotation(cooldown) {
 export function createProviders(db, { fetchImpl = fetch } = {}) {
   const cooldown = new Map();
   const preferChat = new Set();
+  const clearPreferChat = (providerId) => {
+    const prefix = `${providerId}:`;
+    for (const key of preferChat) if (key.startsWith(prefix)) preferChat.delete(key);
+  };
   const rotateText = createRotation(cooldown);
   const rotateEdit = createRotation(cooldown);
 
@@ -337,18 +341,19 @@ export function createProviders(db, { fetchImpl = fetch } = {}) {
   /** 调一次接口出一张图，返回图片 Buffer 及实际生效的协议（images / chat） */
   async function generateOnceDetailed({ provider, model }, { prompt, size, refs = [] }) {
     const mode = provider.protocol || 'auto';
-    if (mode === 'chat' || (mode === 'auto' && preferChat.has(provider.id))) {
+    const comboKey = `${provider.id}:${model}`;
+    if (mode === 'chat' || (mode === 'auto' && preferChat.has(comboKey))) {
       return { buffer: await generateViaChat(provider, model, { prompt, size, refs }), protocol: 'chat' };
     }
     if (mode === 'images') {
       return { buffer: await generateViaImages(provider, model, { prompt, size, refs }), protocol: 'images' };
     }
-    // auto：优先标准 /images/*，遇到 404/405/501 或明确不支持时自动切换 /chat/completions
+    // auto：按「接口 + 模型」粒度优先标准 /images/*，遇到 404/405/501 或明确不支持时自动切换 /chat/completions
     try {
       return { buffer: await generateViaImages(provider, model, { prompt, size, refs }), protocol: 'images' };
     } catch (err) {
       if (!shouldFallbackToChat(err)) throw err;
-      preferChat.add(provider.id);
+      preferChat.add(comboKey);
       return { buffer: await generateViaChat(provider, model, { prompt, size, refs }), protocol: 'chat' };
     }
   }
@@ -400,7 +405,7 @@ export function createProviders(db, { fetchImpl = fetch } = {}) {
       const old = get(id);
       if (!old) throw notFound('接口不存在');
       const v = validate(input, old);
-      preferChat.delete(id);
+      clearPreferChat(id);
       db.prepare(`
         UPDATE providers SET name = ?, base_url = ?, api_key = ?, models = ?, protocol = ?, enabled = ?, supports_edit = ?, sort = ?, updated_at = ?
         WHERE id = ?
@@ -408,7 +413,7 @@ export function createProviders(db, { fetchImpl = fetch } = {}) {
       audit(db, adminId, 'provider.update', { id, name: v.name, protocol: v.protocol });
     },
     remove(id, adminId) {
-      preferChat.delete(id);
+      clearPreferChat(id);
       if (!db.prepare('DELETE FROM providers WHERE id = ?').run(id).changes) throw notFound('接口不存在');
       audit(db, adminId, 'provider.delete', { id });
     },

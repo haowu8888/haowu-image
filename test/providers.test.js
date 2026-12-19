@@ -149,6 +149,43 @@ test('auto 协议在 /images/generations 返回 404 时自动降级 /chat/comple
   assert.equal(urls[3], 'https://example.test/v1/images/generations');
 });
 
+test('auto 协议按接口+模型粒度隔离，同接口混配 gemini 与 gpt-image 互不影响', async (t) => {
+  const seen = [];
+  const fetchImpl = async (url, init = {}) => {
+    const u = String(url);
+    const body = JSON.parse(init.body);
+    seen.push({ path: new URL(u).pathname, model: body.model });
+    if (body.model === 'gemini-3-pro-image' && u.endsWith('/images/generations')) {
+      return new Response(JSON.stringify({ error: { message: 'model gemini-3-pro-image is only supported on /v1/chat/completions' } }), { status: 503 });
+    }
+    if (body.model === 'gpt-image-2.6-flare' && u.endsWith('/chat/completions')) {
+      return new Response(JSON.stringify({ error: { message: 'model gpt-image-2.6-flare is only supported on /v1/images/generations and /v1/images/edits' } }), { status: 503 });
+    }
+    if (u.endsWith('/chat/completions')) {
+      return Response.json({ choices: [{ message: { images: [{ image_url: { url: `data:image/png;base64,${TEST_PNG_B64}` } }] } }] });
+    }
+    return Response.json({ data: [{ b64_json: TEST_PNG_B64 }] });
+  };
+  const { providers, next } = setup(t, [{ models: 'gemini-3-pro-image,gpt-image-2.6-flare', protocol: 'auto' }], { fetchImpl });
+  const candidates = next();
+  const gem = candidates.find((c) => c.model === 'gemini-3-pro-image');
+  const gpt = candidates.find((c) => c.model === 'gpt-image-2.6-flare');
+
+  // gemini 降级到 /chat/completions 并记住自身偏好
+  assert.equal((await providers.generateOnceDetailed(gem, { prompt: 'a', size: '1024x1024' })).protocol, 'chat');
+  // 同一接口下的 gpt-image-2.6-flare 依然走 /images/generations，不受 gemini 影响
+  assert.equal((await providers.generateOnceDetailed(gpt, { prompt: 'b', size: '1024x1024' })).protocol, 'images');
+  // 再次调用 gemini 直接走 /chat/completions
+  assert.equal((await providers.generateOnceDetailed(gem, { prompt: 'c', size: '1024x1024' })).protocol, 'chat');
+
+  assert.deepEqual(seen, [
+    { path: '/v1/images/generations', model: 'gemini-3-pro-image' },
+    { path: '/v1/chat/completions', model: 'gemini-3-pro-image' },
+    { path: '/v1/images/generations', model: 'gpt-image-2.6-flare' },
+    { path: '/v1/chat/completions', model: 'gemini-3-pro-image' }
+  ]);
+});
+
 test('test() 能识别 CLIProxyAPI 响应头，testGenerate() 返回预览图并写入 test:* attempts 记录', async (t) => {
   const fetchImpl = async (url) => {
     const u = String(url);

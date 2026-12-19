@@ -69,7 +69,7 @@ async function testProvider(id) {
   out.innerHTML = '<span class="muted">测试连接中…</span>';
   const r = await api(`/api/admin/providers/${id}/test`, { method: 'POST' });
   const cpaHint = r.detected
-    ? `<span class="pill warn">检测到 ${esc(r.detected)}${r.protocol === 'images' ? '（建议改协议为 Chat / 自动适配）' : ''}</span> `
+    ? `<span class="pill warn">检测到 ${esc(r.detected)}${r.protocol === 'images' ? '（如有 Gemini 模型建议选自动适配）' : ''}</span> `
     : '';
   out.innerHTML = r.ok
     ? `<span class="pill ok">连通 ${r.ms}ms</span> ${cpaHint}${r.missing.length ? `<span class="pill bad">接口里没有：${esc(r.missing.join(', '))}</span> ` : ''}<span class="muted">可用生图模型：${esc(r.models.join(', ') || '（列表里没有）')}</span>`
@@ -155,8 +155,8 @@ function providerForm(p) {
     <label class="field"><span>模型（多个用逗号分隔，轮流作为首选）</span><input class="input" name="models" value="${esc(p?.models || '')}" placeholder="gemini-3-pro-image-preview,gpt-image-1" required></label>
     <label class="field"><span>接口协议</span>
       <select class="input" name="protocol">
-        <option value="auto" ${proto === 'auto' ? 'selected' : ''}>自动适配（优先 /images，不支持自动切 /chat/completions）</option>
-        <option value="chat" ${proto === 'chat' ? 'selected' : ''}>Chat 生图（CLIProxyAPI / Gemini，直接走 /chat/completions）</option>
+        <option value="auto" ${proto === 'auto' ? 'selected' : ''}>自动适配（推荐：按模型自动选 /images 或 /chat/completions）</option>
+        <option value="chat" ${proto === 'chat' ? 'selected' : ''}>Chat 生图（仅 /chat/completions，适合 Gemini 类生图模型）</option>
         <option value="images" ${proto === 'images' ? 'selected' : ''}>标准 OpenAI（仅 /images/generations 与 /images/edits）</option>
       </select>
     </label>
