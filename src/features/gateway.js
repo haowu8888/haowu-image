@@ -82,11 +82,18 @@ export function createGateway({ db, config, settings, providers, images, log = c
         errors.push(`${host}/${c.model}: ${reason}`);
         providers.markFailed(c);
         db.prepare('INSERT INTO attempts (generation_id, provider_id, provider, model, ok, ms, error, created_at) VALUES (?, ?, ?, ?, 0, ?, ?, ?)')
-          .run(`gw:${reqId}`, c.provider.id, host, c.model, Date.now() - t, reason.slice(0, 500), now());
+          .run(`gw:${reqId}`, c.provider.id, host, c.model, Date.now() - t, reason.slice(0, 1000), now());
         log.warn?.(`网关 ${reqId} ${host} ${c.model} 失败：${reason.slice(0, 200)}`);
       }
     }
     throw new AppError(502, 'UPSTREAM_FAILED', `生图失败（已尝试 ${candidates.length} 次）：${errors.at(-1) || '上游接口不可用'}`);
+  }
+
+  function recordLog({ reqId, mode, prompt, requestedModel, size, n, refCount, status, provider = '', model = '', attemptsCount = 0, durationMs = 0, error = '' }) {
+    db.prepare(`
+      INSERT INTO gateway_logs (id, mode, prompt, requested_model, size, n, ref_count, status, provider, model, attempts_count, duration_ms, error, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(reqId, mode, prompt.slice(0, 2000), String(requestedModel || 'auto').slice(0, 120), size, n, refCount, status, provider, model, attemptsCount, durationMs, String(error || '').slice(0, 1000), now());
   }
 
   async function generate({ prompt, model = 'auto', size = DEFAULT_SIZE, n = 1, rawRefs = [], minSide = 32, expectPortrait = false }) {
@@ -106,25 +113,42 @@ export function createGateway({ db, config, settings, providers, images, log = c
     }
 
     const reqId = shortId(10);
+    const mode = refs.length ? 'edit' : 'text';
+    const started = Date.now();
     const results = [];
-    for (let i = 0; i < count; i += 1) {
-      results.push(await generateOne({
-        reqId,
-        prompt: text,
-        model,
-        size: targetSize,
-        refs,
-        minSide: Number.isFinite(Number(minSide)) ? Math.max(1, Number(minSide)) : 32,
-        expectPortrait: Boolean(expectPortrait)
-      }));
+    try {
+      for (let i = 0; i < count; i += 1) {
+        results.push(await generateOne({
+          reqId,
+          prompt: text,
+          model,
+          size: targetSize,
+          refs,
+          minSide: Number.isFinite(Number(minSide)) ? Math.max(1, Number(minSide)) : 32,
+          expectPortrait: Boolean(expectPortrait)
+        }));
+      }
+    } catch (err) {
+      const attemptsCount = db.prepare('SELECT COUNT(*) AS n FROM attempts WHERE generation_id = ?').get(`gw:${reqId}`).n;
+      recordLog({
+        reqId, mode, prompt: text, requestedModel: model, size: targetSize, n: count, refCount: refs.length,
+        status: 'failed', attemptsCount, durationMs: Date.now() - started, error: err.message
+      });
+      throw err;
     }
 
     const last = results.at(-1);
+    const totalAttempts = results.reduce((sum, item) => sum + item.attempts, 0);
+    recordLog({
+      reqId, mode, prompt: text, requestedModel: model, size: targetSize, n: count, refCount: refs.length,
+      status: 'done', provider: last.host, model: last.model, attemptsCount: totalAttempts, durationMs: Date.now() - started
+    });
     return {
       headers: {
         'X-Image-Provider': last.host,
         'X-Image-Model': last.model,
-        'X-Image-Attempts': String(results.reduce((sum, item) => sum + item.attempts, 0))
+        'X-Image-Attempts': String(totalAttempts),
+        'X-Image-Request-Id': reqId
       },
       body: {
         created: Math.floor(Date.now() / 1000),

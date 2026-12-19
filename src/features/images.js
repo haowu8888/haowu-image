@@ -39,6 +39,14 @@ export function createImages({ imageDir, uploadDir }) {
       }
       return meta;
     },
+    /** 为后台「测试生图」生成轻量的内存预览 data URI（不落盘） */
+    async makeTestPreview(buffer) {
+      const thumb = await sharp(buffer, { limitInputPixels: LIMIT_PIXELS })
+        .resize({ width: 420, height: 420, fit: 'inside', withoutEnlargement: true })
+        .webp({ quality: 82 })
+        .toBuffer();
+      return `data:image/webp;base64,${thumb.toString('base64')}`;
+    },
     /** 将参考图转正方向、压到长边 ≤ 2048 并统一转成 PNG Buffer */
     async normalizeRef(buffer) {
       try {

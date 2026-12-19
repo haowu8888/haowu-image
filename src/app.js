@@ -248,6 +248,8 @@ export function createApp({ db, config, fetchImpl = fetch, log = console }) {
       publicImages: one("SELECT COUNT(*) AS n FROM generations WHERE is_public = 1 AND hidden = 0 AND status = 'done' AND deleted_at IS NULL").n,
       avgMs24h: one("SELECT CAST(AVG(duration_ms) AS INTEGER) AS n FROM generations WHERE status = 'done' AND finished_at >= ?", day).n,
       pendingRefunds: one("SELECT COUNT(*) AS n FROM generations WHERE status = 'failed' AND charged = 1 AND refunded = 0 AND cost > 0 AND error != '扣费中'").n,
+      gateway24h: one("SELECT COUNT(*) AS n FROM gateway_logs WHERE status = 'done' AND created_at >= ?", day).n,
+      gatewayFailed24h: one("SELECT COUNT(*) AS n FROM gateway_logs WHERE status = 'failed' AND created_at >= ?", day).n,
       providerStats: providers.stats(),
       walletMode: wallet.remote ? 'pass' : 'local'
     });
@@ -279,6 +281,73 @@ export function createApp({ db, config, fetchImpl = fetch, log = console }) {
     sendJson(res, 200, { ok: true });
   });
   admin('POST', '/providers/:id/test', async ({ res, params }) => sendJson(res, 200, await providers.test(Number(params.id))));
+  admin('POST', '/providers/:id/test-generate', async ({ res, params, body }) => sendJson(res, 200, await providers.testGenerate(Number(params.id), body, images)));
+
+  admin('GET', '/gateway-logs', ({ res, url }) => {
+    const where = ['1 = 1'];
+    const args = [];
+    const status = url.searchParams.get('status');
+    if (['done', 'failed'].includes(status)) { where.push('status = ?'); args.push(status); }
+    const mode = url.searchParams.get('mode');
+    if (['text', 'edit'].includes(mode)) { where.push('mode = ?'); args.push(mode); }
+    const q = (url.searchParams.get('q') || '').trim();
+    if (q) {
+      where.push('(id = ? OR prompt LIKE ? OR provider LIKE ? OR model LIKE ? OR requested_model LIKE ? OR error LIKE ?)');
+      args.push(q, `%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`);
+    }
+    const offset = Math.max(0, Number(url.searchParams.get('cursor')) || 0);
+    const rows = db.prepare(`
+      SELECT * FROM gateway_logs WHERE ${where.join(' AND ')} ORDER BY created_at DESC, rowid DESC LIMIT 51 OFFSET ?
+    `).all(...args, offset);
+    const attemptsOf = db.prepare('SELECT id, provider, model, ok, ms, error, created_at FROM attempts WHERE generation_id = ? ORDER BY id');
+    sendJson(res, 200, {
+      items: rows.slice(0, 50).map((r) => ({
+        id: r.id, mode: r.mode, prompt: r.prompt, requestedModel: r.requested_model, size: r.size, n: r.n,
+        refCount: r.ref_count, status: r.status, provider: r.provider, model: r.model,
+        attemptsCount: r.attempts_count, durationMs: r.duration_ms, error: r.error, createdAt: r.created_at,
+        attempts: attemptsOf.all(`gw:${r.id}`).map((a) => ({
+          id: a.id, provider: a.provider, model: a.model, ok: Boolean(a.ok), ms: a.ms, error: a.error, createdAt: a.created_at
+        }))
+      })),
+      next: rows.length > 50 ? offset + 50 : null
+    });
+  });
+
+  admin('GET', '/attempts', ({ res, url }) => {
+    const where = ['1 = 1'];
+    const args = [];
+    const source = url.searchParams.get('source');
+    if (source === 'gateway') where.push("generation_id LIKE 'gw:%'");
+    else if (source === 'test') where.push("generation_id LIKE 'test:%'");
+    else if (source === 'studio') where.push("generation_id NOT LIKE 'gw:%' AND generation_id NOT LIKE 'test:%'");
+    const ok = url.searchParams.get('ok');
+    if (ok === '1' || ok === '0') { where.push('ok = ?'); args.push(Number(ok)); }
+    const q = (url.searchParams.get('q') || '').trim();
+    if (q) {
+      where.push('(generation_id LIKE ? OR provider LIKE ? OR model LIKE ? OR error LIKE ?)');
+      args.push(`%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`);
+    }
+    const offset = Math.max(0, Number(url.searchParams.get('cursor')) || 0);
+    const rows = db.prepare(`
+      SELECT id, generation_id, provider_id, provider, model, ok, ms, error, created_at
+      FROM attempts WHERE ${where.join(' AND ')} ORDER BY id DESC LIMIT 61 OFFSET ?
+    `).all(...args, offset);
+    sendJson(res, 200, {
+      items: rows.slice(0, 60).map((a) => ({
+        id: a.id,
+        generationId: a.generation_id,
+        source: a.generation_id.startsWith('gw:') ? 'gateway' : a.generation_id.startsWith('test:') ? 'test' : 'studio',
+        providerId: a.provider_id,
+        provider: a.provider,
+        model: a.model,
+        ok: Boolean(a.ok),
+        ms: a.ms,
+        error: a.error,
+        createdAt: a.created_at
+      })),
+      next: rows.length > 60 ? offset + 60 : null
+    });
+  });
 
   admin('GET', '/styles', ({ res }) => sendJson(res, 200, { items: styles.listAll() }));
   admin('POST', '/styles', ({ res, user, body }) => sendJson(res, 201, { id: styles.create(body, user.id) }));

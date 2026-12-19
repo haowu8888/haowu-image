@@ -179,3 +179,103 @@ test('指定具体模型时优先调度该模型对应的接口', async (t) => {
   assert.deepEqual(usedModels, ['m-b']);
   assert.equal(res.headers.get('x-image-model'), 'm-b');
 });
+
+test('网关成功与失败调用均写入 gateway_logs，后台可查网关请求记录、上游明细并执行测试生图', async (t) => {
+  const fetchImpl = async (url) => {
+    const u = String(url);
+    if (u.startsWith('https://cpa.test/v1/images/')) return new Response('404 page not found', { status: 404 });
+    if (u.startsWith('https://cpa.test/v1/chat/completions')) {
+      return Response.json({
+        choices: [{ message: { images: [{ image_url: { url: `data:image/png;base64,${PORTRAIT_PNG.toString('base64')}` } }] } }]
+      });
+    }
+    if (u.startsWith('https://fail.test/')) return new Response(JSON.stringify({ error: { message: 'quota exceeded' } }), { status: 429 });
+    throw new Error(`unexpected ${u}`);
+  };
+  const app = await startGatewayApp({ GATEWAY_API_KEYS: 'gw-log-token' }, fetchImpl);
+  t.after(() => app.close());
+
+  // 管理员登录
+  const login = await fetch(`${app.base}/auth/dev`, {
+    method: 'POST',
+    headers: { origin: app.base, 'content-type': 'application/json' },
+    body: JSON.stringify({ email: 'admin@x.test' })
+  });
+  const cookie = login.headers.getSetCookie().find((c) => c.startsWith('xy_session=')).split(';')[0];
+
+  // 先只配一个会失败的接口，触发一次网关失败调用
+  const pFail = await fetch(`${app.base}/api/admin/providers`, {
+    method: 'POST',
+    headers: { origin: app.base, cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ name: 'fail-one', baseUrl: 'https://fail.test/v1', apiKey: 'k1', models: 'bad-img', protocol: 'images' })
+  });
+  assert.equal(pFail.status, 201);
+
+  const failRes = await fetch(`${app.base}/v1/images/generations`, {
+    method: 'POST',
+    headers: { authorization: 'Bearer gw-log-token', 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'auto', prompt: '失败测试图', size: '1024x1024' })
+  });
+  assert.equal(failRes.status, 502);
+
+  // 添加一个 CLIProxyAPI 接口并停用失败接口
+  const pCpa = await fetch(`${app.base}/api/admin/providers`, {
+    method: 'POST',
+    headers: { origin: app.base, cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ name: 'cpa-node', baseUrl: 'https://cpa.test/v1', apiKey: 'k2', models: 'gemini-3-pro-image', protocol: 'auto' })
+  });
+  const { id: cpaId } = await pCpa.json();
+  const { id: failId } = await pFail.json();
+  await fetch(`${app.base}/api/admin/providers/${failId}`, {
+    method: 'PUT',
+    headers: { origin: app.base, cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ enabled: false })
+  });
+
+  // 通过网关走 CLIProxyAPI 成功生图
+  const okRes = await fetch(`${app.base}/v1/images/generations`, {
+    method: 'POST',
+    headers: { authorization: 'Bearer gw-log-token', 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'auto', prompt: '成功测试图', size: '1536x2048' })
+  });
+  assert.equal(okRes.status, 200);
+  assert.ok(okRes.headers.get('x-image-request-id'));
+
+  // 后台「测试生图」接口
+  const tgRes = await fetch(`${app.base}/api/admin/providers/${cpaId}/test-generate`, {
+    method: 'POST',
+    headers: { origin: app.base, cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'gemini-3-pro-image', prompt: '一只猫', size: '1024x1024' })
+  });
+  assert.equal(tgRes.status, 200);
+  const tg = await tgRes.json();
+  assert.equal(tg.ok, true);
+  assert.equal(tg.protocol, 'chat');
+  assert.ok(tg.preview.startsWith('data:image/webp;base64,'));
+
+  // 查询网关请求记录
+  const gwLogs = await (await fetch(`${app.base}/api/admin/gateway-logs`, { headers: { cookie } })).json();
+  assert.equal(gwLogs.items.length, 2);
+  assert.equal(gwLogs.items[0].status, 'done');
+  assert.equal(gwLogs.items[0].provider, 'cpa.test');
+  assert.equal(gwLogs.items[1].status, 'failed');
+  assert.match(gwLogs.items[1].error, /quota exceeded/);
+  assert.equal(gwLogs.items[1].attempts.length, 1);
+  assert.match(gwLogs.items[1].attempts[0].error, /quota exceeded/);
+
+  // 查询上游调用明细（按来源筛选 gateway / test）
+  const gwAttempts = await (await fetch(`${app.base}/api/admin/attempts?source=gateway`, { headers: { cookie } })).json();
+  assert.equal(gwAttempts.items.length, 2);
+  assert.equal(gwAttempts.items.every((a) => a.source === 'gateway'), true);
+
+  const testAttempts = await (await fetch(`${app.base}/api/admin/attempts?source=test`, { headers: { cookie } })).json();
+  assert.equal(testAttempts.items.length, 1);
+  assert.equal(testAttempts.items[0].ok, true);
+
+  // 概览统计包含网关计数与最近报错
+  const ov = await (await fetch(`${app.base}/api/admin/overview`, { headers: { cookie } })).json();
+  assert.equal(ov.gateway24h, 1);
+  assert.equal(ov.gatewayFailed24h, 1);
+  const failStat = ov.providerStats.find((s) => s.provider === 'fail.test');
+  assert.match(failStat.lastError, /quota exceeded/);
+});

@@ -45,6 +45,18 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
 .prov-row .nm { font-weight: 600; }
 .prov-row .sub { font-size: 12px; color: var(--faint); word-break: break-all; }
 .prov-row .test-out { font-size: 12px; margin-top: 4px; }
+.test-gen-result { margin-top: 12px; padding: 12px; background: var(--bg-2); border: 1px solid var(--line); border-radius: 10px; display: grid; gap: 8px; font-size: 13px; }
+.test-gen-preview { max-width: 100%; max-height: 300px; object-fit: contain; border-radius: 8px; background: var(--panel); border: 1px solid var(--line); }
+.err-pre { white-space: pre-wrap; word-break: break-all; font: 12px/1.5 var(--mono); color: #ffb3a8; background: rgba(255, 93, 93, 0.08); border: 1px solid rgba(255, 93, 93, 0.2); border-radius: 8px; padding: 8px 10px; margin: 0; max-height: 200px; overflow: auto; }
+.log-tabs { display: flex; gap: 8px; flex-wrap: wrap; }
+.log-tabs .btn.on { background: var(--panel-2); border-color: var(--accent); color: var(--text); }
+.err-cell { max-width: 360px; word-break: break-all; font-size: 12px; color: #ff9b8f; }
+.log-detail summary { cursor: pointer; color: var(--muted); font-size: 12px; }
+.log-detail pre { white-space: pre-wrap; word-break: break-all; font: 11px/1.5 var(--mono); color: var(--muted); background: var(--bg-2); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; margin: 6px 0 0; max-height: 220px; overflow: auto; }
+.panel-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 12px; }
+.panel-head h3 { margin: 0; }
+.panel-head a { font-size: 13px; color: var(--accent); text-decoration: none; }
+.panel-head a:hover { text-decoration: underline; }
 .style-row { display: grid; grid-template-columns: 64px minmax(0, 1fr) auto; gap: 14px; align-items: center; padding: 12px; background: var(--bg-2); border: 1px solid var(--line); border-radius: 12px; }
 .style-row .cv { display: grid; place-items: center; background: var(--panel-2); width: 64px; height: 48px; border-radius: 8px; overflow: hidden; }
 .style-row .cv img { display: block; width: 100%; height: 100%; object-fit: cover; }

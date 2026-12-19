@@ -150,6 +150,31 @@ const MIGRATIONS = [
   `
   CREATE INDEX generations_featured_style ON generations(style_id, published_at DESC, id)
     WHERE featured = 1 AND is_public = 1 AND hidden = 0 AND status = 'done' AND deleted_at IS NULL;
+  `,
+  `
+  -- 接口协议：auto（默认优先 /images/*，遇到 404/405/不支持自动降级 /chat/completions）、images（仅 /images/*）、chat（CLIProxyAPI / Chat Completions 生图）
+  ALTER TABLE providers ADD COLUMN protocol TEXT NOT NULL DEFAULT 'auto';
+
+  -- 统一生图网关请求日志（/v1/images/generations 与 /v1/images/edits），通过 'gw:' || id 关联 attempts 明细
+  CREATE TABLE gateway_logs (
+    id TEXT PRIMARY KEY,
+    mode TEXT NOT NULL CHECK (mode IN ('text', 'edit')),
+    prompt TEXT NOT NULL,
+    requested_model TEXT NOT NULL DEFAULT 'auto',
+    size TEXT NOT NULL,
+    n INTEGER NOT NULL DEFAULT 1,
+    ref_count INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL CHECK (status IN ('done', 'failed')),
+    provider TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    attempts_count INTEGER NOT NULL DEFAULT 0,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX gateway_logs_time ON gateway_logs(created_at DESC);
+  CREATE INDEX gateway_logs_status ON gateway_logs(status, created_at DESC);
+  CREATE INDEX attempts_generation ON attempts(generation_id);
   `
 ];
 

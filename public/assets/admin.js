@@ -1,8 +1,9 @@
+import { logs } from './admin-logs.js';
 import { providers } from './admin-providers.js';
 import { $, $$, api, confirmDialog, esc, formatTime, promptDialog, renderTopbar, styleArt, toast, toastError } from './ui.js';
 
 const view = $('#view');
-const VIEWS = { overview, providers, styles, settings, works, users };
+const VIEWS = { overview, providers, logs, styles, settings, works, users };
 init().catch(toastError);
 
 async function init() {
@@ -42,13 +43,14 @@ async function overview() {
       <div class="stat"><span>平均出图耗时</span><b>${sec(o.avgMs24h)}</b></div>
       <div class="stat"><span>排队 / 生成中</span><b>${o.queued}<small>/ ${o.running}</small></b></div>
       <div class="stat"><span>广场公开作品</span><b>${o.publicImages}</b></div>
+      <div class="stat"><span>24 小时网关成功</span><b>${o.gateway24h}<small>${o.gatewayFailed24h} 失败</small></b></div>
       <div class="stat"><span>待补退费</span><b style="${o.pendingRefunds ? 'color:var(--gold)' : ''}">${o.pendingRefunds}</b></div>
     </div>
-    <div class="panel"><h3>近 24 小时接口调用</h3>
-      ${o.providerStats.length ? `<div class="table-wrap"><table class="tbl"><thead><tr><th>接口</th><th>模型</th><th class="num">调用</th><th class="num">成功率</th><th class="num">平均耗时</th><th>最近</th></tr></thead><tbody>
+    <div class="panel"><div class="panel-head"><h3>近 24 小时接口调用</h3><a href="#logs">查看调用记录 →</a></div>
+      ${o.providerStats.length ? `<div class="table-wrap"><table class="tbl"><thead><tr><th>接口</th><th>模型</th><th class="num">调用</th><th class="num">成功率</th><th class="num">平均耗时</th><th>最近</th><th>最近报错</th></tr></thead><tbody>
         ${o.providerStats.map((s) => `<tr><td>${esc(s.provider)}</td><td>${esc(s.model)}</td><td class="num">${s.total}</td>
           <td class="num"><span class="pill ${s.ok / s.total >= 0.8 ? 'ok' : s.ok / s.total >= 0.4 ? 'warn' : 'bad'}">${Math.round((s.ok / s.total) * 100)}%</span></td>
-          <td class="num">${sec(s.avgMs)}</td><td class="muted">${esc(formatTime(s.lastAt))}</td></tr>`).join('')}
+          <td class="num">${sec(s.avgMs)}</td><td class="muted">${esc(formatTime(s.lastAt))}</td><td class="err-cell">${esc(s.lastError || '—')}</td></tr>`).join('')}
       </tbody></table></div>` : '<div class="muted">还没有调用记录</div>'}
     </div>`;
 }
