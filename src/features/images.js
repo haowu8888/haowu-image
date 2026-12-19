@@ -22,14 +22,36 @@ export function createImages({ imageDir, uploadDir }) {
   }
 
   return {
-    /** 存接口返回的图，返回宽高、格式和字节数 */
-    async saveGenerated(id, buffer) {
+    /** 校验上游返回的图片字节是否有效，并返回尺寸与格式 */
+    async verifyGenerated(buffer, { minSide = 32, expectPortrait = false } = {}) {
       let meta;
       try {
         meta = await sharp(buffer, { limitInputPixels: LIMIT_PIXELS }).metadata();
       } catch {
         throw new Error(`接口返回的不是图片（${buffer.subarray(0, 60).toString('utf8').replace(/\s+/g, ' ')}）`);
       }
+      if (!meta.width || !meta.height || !meta.format) throw new Error('接口返回的图片信息不完整');
+      if (minSide > 0 && Math.min(meta.width, meta.height) < minSide) {
+        throw new Error(`图片分辨率过低（${meta.width}×${meta.height}，要求短边 ≥${minSide}）`);
+      }
+      if (expectPortrait && meta.width > meta.height * 1.05) {
+        throw new Error(`返回了横图（${meta.width}×${meta.height}），要求竖图`);
+      }
+      return meta;
+    },
+    /** 将参考图转正方向、压到长边 ≤ 2048 并统一转成 PNG Buffer */
+    async normalizeRef(buffer) {
+      try {
+        return await sharp(buffer, { limitInputPixels: LIMIT_PIXELS }).rotate()
+          .resize({ width: MAX_UPLOAD_SIDE, height: MAX_UPLOAD_SIDE, fit: 'inside', withoutEnlargement: true })
+          .png().toBuffer({ resolveWithObject: true });
+      } catch {
+        throw badRequest('不是能识别的图片（支持 PNG、JPG、WebP）', 'BAD_IMAGE');
+      }
+    },
+    /** 存接口返回的图，返回宽高、格式和字节数 */
+    async saveGenerated(id, buffer) {
+      const meta = await this.verifyGenerated(buffer, { minSide: 1 });
       const ext = FORMATS[meta.format];
       const dir = dirOf(imageDir, id);
       mkdirSync(dir, { recursive: true });
@@ -49,14 +71,7 @@ export function createImages({ imageDir, uploadDir }) {
 
     /** 参考图：转正方向、长边压到 2048、统一存 PNG（各家 /images/edits 都收 PNG） */
     async saveUpload(id, buffer) {
-      let out;
-      try {
-        out = await sharp(buffer, { limitInputPixels: LIMIT_PIXELS }).rotate()
-          .resize({ width: MAX_UPLOAD_SIDE, height: MAX_UPLOAD_SIDE, fit: 'inside', withoutEnlargement: true })
-          .png().toBuffer({ resolveWithObject: true });
-      } catch {
-        throw badRequest('不是能识别的图片（支持 PNG、JPG、WebP）', 'BAD_IMAGE');
-      }
+      const out = await this.normalizeRef(buffer);
       const dir = dirOf(uploadDir, id);
       mkdirSync(dir, { recursive: true });
       writeFileSync(join(dir, `${id}.png`), out.data);

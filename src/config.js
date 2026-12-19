@@ -33,7 +33,8 @@ export function loadConfig(source = process.env) {
     pass: passUrl ? { url: passUrl, clientId: source.PASS_CLIENT_ID, clientSecret: source.PASS_CLIENT_SECRET } : null,
     // 没接通行证、且只在本机访问时，允许 /auth/dev 免密登录（本地开发和测试用），余额记在本地
     devLogin: !passUrl && loopback,
-    siteName: source.SITE_NAME || '显影'
+    siteName: source.SITE_NAME || '显影',
+    gatewayApiKeys: String(source.GATEWAY_API_KEYS || '').split(',').map((s) => s.trim()).filter(Boolean)
   };
 }
 

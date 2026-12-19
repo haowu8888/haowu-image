@@ -17,10 +17,12 @@ import { createStyles } from './features/styles.js';
 import { createImages } from './features/images.js';
 import { createJobs } from './features/jobs.js';
 import { createEnhancer } from './features/enhance.js';
+import { createGateway } from './features/gateway.js';
 import { authorName, createGallery, viewGeneration } from './features/gallery.js';
 
 const PUBLIC_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', 'public');
 const MAX_UPLOAD_BYTES = 12 * 1024 * 1024;
+const MAX_GATEWAY_UPLOAD_BYTES = 24 * 1024 * 1024;
 const STATE_COOKIE = 'xy_oauth';
 
 export function createApp({ db, config, fetchImpl = fetch, log = console }) {
@@ -33,6 +35,7 @@ export function createApp({ db, config, fetchImpl = fetch, log = console }) {
   const images = createImages(config);
   const jobs = createJobs({ db, settings, providers, images, wallet, styles, log });
   const enhancer = createEnhancer({ settings, wallet, fetchImpl });
+  const gateway = createGateway({ db, config, settings, providers, images, log });
   const gallery = createGallery(db);
   styles.seed();
 
@@ -250,11 +253,14 @@ export function createApp({ db, config, fetchImpl = fetch, log = console }) {
     });
   });
 
-  admin('GET', '/settings', ({ res }) => sendJson(res, 200, settings.forAdmin()));
+  admin('GET', '/settings', ({ res }) => sendJson(res, 200, {
+    ...settings.forAdmin(),
+    gatewayEnvConfigured: gateway.hasEnvKeys()
+  }));
   admin('PUT', '/settings', ({ res, user, body }) => {
     const out = settings.update(body, user.id);
     jobs.kick();
-    sendJson(res, 200, out);
+    sendJson(res, 200, { ...out, gatewayEnvConfigured: gateway.hasEnvKeys() });
   });
   admin('POST', '/chat/test', async ({ res }) => sendJson(res, 200, await enhancer.test()));
 
@@ -361,10 +367,74 @@ export function createApp({ db, config, fetchImpl = fetch, log = console }) {
     sendJson(res, 200, { balance });
   });
 
+  // ---------- 统一生图网关（OpenAI 兼容） ----------
+  r('GET', '/v1/models', ({ req, res }) => {
+    gateway.authorize(req);
+    sendJson(res, 200, gateway.listModels());
+  });
+
+  r('POST', '/v1/images/generations', async ({ req, res, body }) => {
+    gateway.authorize(req);
+    const out = await gateway.generate({
+      prompt: body.prompt,
+      model: body.model,
+      size: body.size,
+      n: body.n,
+      minSide: body.min_side,
+      expectPortrait: body.expect_portrait
+    });
+    for (const [k, v] of Object.entries(out.headers)) res.setHeader(k, v);
+    sendJson(res, 200, out.body);
+  });
+
+  r('POST', '/v1/images/edits', async ({ req, res }) => {
+    gateway.authorize(req);
+    const contentType = String(req.headers['content-type'] || '');
+    if (!contentType.toLowerCase().includes('multipart/form-data')) {
+      throw badRequest('edits 接口需要使用 multipart/form-data 提交');
+    }
+    const raw = await readBuffer(req, MAX_GATEWAY_UPLOAD_BYTES);
+    let form;
+    try {
+      form = await new Request('http://local/v1/images/edits', {
+        method: 'POST',
+        headers: { 'content-type': contentType },
+        body: raw
+      }).formData();
+    } catch {
+      throw badRequest('无法解析 multipart/form-data 请求体');
+    }
+    const rawRefs = [];
+    for (const key of ['image[]', 'image']) {
+      for (const entry of form.getAll(key)) {
+        if (entry && typeof entry.arrayBuffer === 'function') {
+          rawRefs.push({ name: entry.name || 'ref.png', buffer: Buffer.from(await entry.arrayBuffer()) });
+        }
+      }
+    }
+    const field = (name) => {
+      const val = form.get(name);
+      return typeof val === 'string' ? val : undefined;
+    };
+    const boolField = (name) => ['1', 'true', 'yes'].includes(String(field(name) || '').toLowerCase());
+    const out = await gateway.generate({
+      prompt: field('prompt'),
+      model: field('model'),
+      size: field('size'),
+      n: field('n') ? Number(field('n')) : 1,
+      rawRefs,
+      minSide: field('min_side') ? Number(field('min_side')) : undefined,
+      expectPortrait: boolField('expect_portrait')
+    });
+    for (const [k, v] of Object.entries(out.headers)) res.setHeader(k, v);
+    sendJson(res, 200, out.body);
+  });
+
   // ---------- 分发 ----------
   async function handle(req, res) {
     securityHeaders(res);
     const url = new URL(req.url, 'http://local');
+    const isGateway = url.pathname.startsWith('/v1/');
     try {
       if (url.pathname === '/health') {
         db.prepare('SELECT 1').get();
@@ -372,20 +442,26 @@ export function createApp({ db, config, fetchImpl = fetch, log = console }) {
       }
       const found = router.match(req.method, url.pathname);
       if (found?.route) {
-        // 改数据的接口要求同源，挡 CSRF（Cookie 已是 SameSite=Lax，这里再加一层）
-        if (!['GET', 'HEAD'].includes(req.method)) checkOrigin(req);
-        const user = auth.userByToken(readCookie(req, SESSION_COOKIE));
-        const isJson = !['GET', 'HEAD', 'DELETE'].includes(req.method) && !url.pathname.startsWith('/api/uploads');
+        // 改数据的接口要求同源，挡 CSRF（Cookie 已是 SameSite=Lax，这里再加一层）；/v1/ 网关走 Bearer Token 鉴权
+        if (!isGateway && !['GET', 'HEAD'].includes(req.method)) checkOrigin(req);
+        const user = isGateway ? null : auth.userByToken(readCookie(req, SESSION_COOKIE));
+        const isJson = !['GET', 'HEAD', 'DELETE'].includes(req.method)
+          && !url.pathname.startsWith('/api/uploads')
+          && url.pathname !== '/v1/images/edits';
         const body = isJson ? await readBody(req) : {};
         return await found.route.handler({ req, res, url, params: found.params, user, body });
       }
       if (found?.methodNotAllowed) throw new AppError(405, 'METHOD_NOT_ALLOWED', '不支持的请求方法');
-      if (['GET', 'HEAD'].includes(req.method) && !url.pathname.startsWith('/api/') && serveStatic(req, res, PUBLIC_DIR, url.pathname)) return;
+      if (['GET', 'HEAD'].includes(req.method) && !url.pathname.startsWith('/api/') && !isGateway && serveStatic(req, res, PUBLIC_DIR, url.pathname)) return;
       throw notFound('页面不存在');
     } catch (err) {
       if (res.headersSent) return res.destroy();
-      if (err instanceof AppError) return sendJson(res, err.status, { error: { code: err.code, message: err.message, ...(err.extra || {}) } });
+      if (err instanceof AppError) {
+        if (isGateway) return sendJson(res, err.status, { error: { message: err.message, type: err.status >= 500 ? 'server_error' : 'invalid_request_error', code: err.code } });
+        return sendJson(res, err.status, { error: { code: err.code, message: err.message, ...(err.extra || {}) } });
+      }
       log.error?.(err.stack || err);
+      if (isGateway) return sendJson(res, 500, { error: { message: '服务器出错了，请稍后再试', type: 'server_error', code: 'INTERNAL' } });
       sendJson(res, 500, { error: { code: 'INTERNAL', message: '服务器出错了，请稍后再试' } });
     }
   }

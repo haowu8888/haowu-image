@@ -167,6 +167,14 @@ async function settings() {
       </div>
       <div class="toolbar"><button class="btn primary">保存</button><button class="btn" type="button" id="chatTest">测试</button><span id="chatOut" class="muted"></span></div>
     </form>
+    <form class="panel" id="fGateway"><h3>统一生图网关（OpenAI 兼容）<small class="muted">供 article 等内部流水线直连，复用本站多接口轮换与失败冷却</small></h3>
+      <div class="form-grid">
+        <label class="field"><span>接口地址（IMAGE_API_BASE）</span><input class="input" value="${esc(`${location.origin}/v1`)}" readonly></label>
+        <label class="field"><span>网关密钥${s.gateway?.hasKey ? `（当前 ${esc(s.gateway.apiKey)}，留空不改）` : s.gatewayEnvConfigured ? '（当前已通过环境变量配置）' : '（未配置）'}</span><input class="input" name="apiKey" type="text" autocomplete="off" placeholder="留空不改，或点击生成随机密钥"></label>
+      </div>
+      <p class="hint">支持 <code>POST /v1/images/generations</code>、<code>POST /v1/images/edits</code> 与 <code>GET /v1/models</code>，请求头带 <code>Authorization: Bearer &lt;密钥&gt;</code>，<code>model</code> 填 <code>auto</code> 走全接口轮换。</p>
+      <div class="toolbar"><button class="btn primary">保存网关密钥</button><button class="btn" type="button" id="gwGen">生成随机密钥</button>${s.gateway?.hasKey ? '<button class="btn danger" type="button" id="gwClear">清空后台密钥</button>' : ''}</div>
+    </form>
     <form class="panel" id="fSafety"><h3>安全提示词 <small class="muted">接在每张图的提示词最后（来自 article 流水线实测版本），留空则不加</small></h3>
       <textarea class="textarea" name="safety" rows="4">${esc(s.safety)}</textarea>
       <button class="btn primary" style="margin-top:10px">保存</button>
@@ -199,6 +207,22 @@ async function settings() {
     const r = await api('/api/admin/chat/test', { method: 'POST' }).catch((err) => ({ ok: false, error: err.message }));
     $('#chatOut').innerHTML = r.ok ? `<span class="pill ok">可用 ${r.ms}ms</span> 回复：${esc(r.reply)}` : `<span class="pill bad">失败</span> ${esc(r.error)}`;
   };
+  $('#fGateway').onsubmit = async (e) => {
+    e.preventDefault();
+    const apiKey = fd('#fGateway').apiKey.trim();
+    if (!apiKey) return toast('请先填写或生成密钥', 'err');
+    await save({ gateway: { apiKey } });
+    settings();
+  };
+  $('#gwGen').onclick = () => {
+    const bytes = crypto.getRandomValues(new Uint8Array(24));
+    const key = 'xy-gw-' + [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+    $('#fGateway input[name="apiKey"]').value = key;
+  };
+  $('#gwClear')?.addEventListener('click', async () => {
+    await save({ gateway: { clearKey: true } });
+    settings();
+  });
   $('#fSafety').onsubmit = (e) => { e.preventDefault(); save(fd('#fSafety')); };
   $('#fNotice').onsubmit = (e) => { e.preventDefault(); save(fd('#fNotice')); };
 }

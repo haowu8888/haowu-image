@@ -16,6 +16,7 @@ export const DEFAULTS = {
     { id: '16:9', size: '2048x1152' }
   ],
   chat: { baseUrl: '', apiKey: '', model: '' },
+  gateway: { apiKey: '' },
   safety: SAFE,
   notice: ''
 };
@@ -39,6 +40,7 @@ export function createSettings(db) {
     forAdmin() {
       const all = this.all();
       all.chat = { ...all.chat, apiKey: maskKey(all.chat.apiKey), hasKey: Boolean(all.chat.apiKey) };
+      all.gateway = { apiKey: maskKey(all.gateway.apiKey), hasKey: Boolean(all.gateway.apiKey) };
       return all;
     },
     /** 后台保存：逐项校验，只改传了的项；密钥留空表示不改 */
@@ -83,6 +85,19 @@ export function createSettings(db) {
           model: String(c.model ?? old.model).trim()
         });
         changed.push('chat');
+      }
+      if (input.gateway) {
+        const old = read('gateway');
+        const g = input.gateway;
+        let apiKey = old.apiKey;
+        if (g.clearKey) apiKey = '';
+        else if (g.apiKey !== undefined && String(g.apiKey).trim()) {
+          const next = String(g.apiKey).trim();
+          if (next.length < 8 || next.length > 200) throw badRequest('网关密钥长度需在 8–200 位之间');
+          apiKey = next;
+        }
+        write('gateway', { apiKey });
+        changed.push('gateway');
       }
       if (input.safety !== undefined) {
         write('safety', String(input.safety).trim().slice(0, 2000));
