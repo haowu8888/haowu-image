@@ -7,6 +7,7 @@ const GEN_TIMEOUT_MS = 300_000;
 const COOLDOWN_MS = 120_000;
 const PROTOCOLS = new Set(['auto', 'images', 'chat']);
 const DEFAULT_TEST_PROMPT = '一只坐在阳光窗台上的橘猫，温暖简约插画风格';
+const IMAGE_MODEL_RE = /image|img|dall|seedream|flux|banana|imagen|kling|grok|midjourney|\bmj\b|ideogram|wanx|cogview|recraft|kolors|jimeng|sd3|sdxl|stable-diffusion|kontext|hidream|bagel/i;
 const ASPECT_RATIOS = [
   ['1:1', 1], ['2:3', 2 / 3], ['3:2', 3 / 2], ['3:4', 3 / 4], ['4:3', 4 / 3],
   ['4:5', 4 / 5], ['5:4', 5 / 4], ['9:16', 9 / 16], ['16:9', 16 / 9], ['21:9', 21 / 9]
@@ -422,28 +423,55 @@ export function createProviders(db, { fetchImpl = fetch } = {}) {
       ids.forEach((id, i) => stmt.run(i, Number(id)));
       audit(db, adminId, 'provider.reorder', { ids });
     },
-    /** 测试连接：拉 /models，看配的模型在不在里面（不出图、不花钱），顺便识别 CLIProxyAPI */
-    async test(id) {
-      const p = get(id);
-      if (!p) throw notFound('接口不存在');
+    /** 从上游拉取 /models 并解析出完整模型列表、疑似生图模型和 CLIProxyAPI 标识 */
+    async lookupModels(input = {}) {
+      const old = input.id !== undefined && input.id !== '' && input.id !== null ? get(Number(input.id)) : null;
+      if (input.id !== undefined && input.id !== '' && input.id !== null && !old) throw notFound('接口不存在');
+      const baseUrl = String(input.baseUrl ?? old?.base_url ?? '').trim().replace(/\/+$/, '');
+      const apiKey = String(input.apiKey || '').trim() || old?.api_key || '';
+      if (!/^https?:\/\/[^\s/]+(\/\S*)?$/.test(baseUrl)) throw badRequest('接口地址要以 http(s):// 开头，一般以 /v1 结尾');
+      if (!apiKey) throw badRequest('要填密钥');
       const t = Date.now();
       try {
-        const { data, headers } = await callRaw(p, '/models', { method: 'GET' }, 20_000);
-        const ids = (data.data || []).map((m) => m.id);
-        const missing = ids.length ? p.models.split(',').filter((m) => !ids.includes(m)) : [];
+        const { data, headers } = await callRaw({ base_url: baseUrl, api_key: apiKey }, '/models', { method: 'GET' }, 20_000);
+        const rawList = Array.isArray(data?.data) ? data.data : (Array.isArray(data?.models) ? data.models : []);
+        const ids = [...new Set(rawList.map((m) => String(typeof m === 'string' ? m : (m?.id ?? m?.name ?? '')).trim()).filter(Boolean))];
         const expose = headers?.get?.('access-control-expose-headers') || '';
         const isCliProxy = Boolean(headers?.get?.('x-cpa-version') || /X-CPA-/i.test(expose));
         return {
           ok: true,
           ms: Date.now() - t,
-          protocol: p.protocol || 'auto',
           detected: isCliProxy ? 'CLIProxyAPI' : null,
-          models: ids.filter((m) => /image|dall|seedream|flux|banana|imagen|kling|grok|midjourney|ideogram|wanx|cogview|recraft/i.test(m)),
-          missing
+          models: ids,
+          imageModels: ids.filter((m) => IMAGE_MODEL_RE.test(m)),
+          total: ids.length
         };
       } catch (err) {
-        return { ok: false, ms: Date.now() - t, error: err.message };
+        return {
+          ok: false,
+          ms: Date.now() - t,
+          error: err.name === 'TimeoutError' ? '连接超时（20s）' : err.message
+        };
       }
+    },
+    /** 测试连接：拉 /models，看配的模型在不在里面（不出图、不花钱），顺便识别 CLIProxyAPI */
+    async test(id) {
+      const p = get(id);
+      if (!p) throw notFound('接口不存在');
+      const r = await this.lookupModels({ id: p.id });
+      if (!r.ok) return { ok: false, ms: r.ms, error: r.error };
+      const ids = r.models;
+      const missing = ids.length ? p.models.split(',').filter((m) => !ids.includes(m)) : [];
+      return {
+        ok: true,
+        ms: r.ms,
+        protocol: p.protocol || 'auto',
+        detected: r.detected,
+        models: r.imageModels,
+        allModels: ids,
+        total: ids.length,
+        missing
+      };
     },
     /** 真实测试生图：调一次指定接口并校验返回图片，返回内存缩略图与详细结果，记录到 attempts */
     async testGenerate(id, { model, prompt, size } = {}, images) {

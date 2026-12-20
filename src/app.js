@@ -116,11 +116,18 @@ export function createApp({ db, config, fetchImpl = fetch, log = console }) {
       pass: pass ? { centerUrl: `${pass.url}/`, shopUrl: `${pass.url}/#shop` } : null
     };
     if (!user) return sendJson(res, 200, { ...base, user: null });
-    const balance = await wallet.balance(user);
+    const balanceStale = wallet.isStale(user);
+    const balance = await wallet.balance(user, { background: true });
     sendJson(res, 200, {
       ...base,
+      balanceStale,
       user: { id: user.id, email: user.email, name: authorName(user), role: user.role, balance }
     });
+  });
+
+  r('GET', '/api/me/balance', async ({ res, user }) => {
+    auth.require(user);
+    sendJson(res, 200, { balance: await wallet.balance(user) });
   });
 
   // ---------- 创作 ----------
@@ -268,6 +275,7 @@ export function createApp({ db, config, fetchImpl = fetch, log = console }) {
 
   admin('GET', '/providers', ({ res }) => sendJson(res, 200, { items: providers.forAdmin() }));
   admin('POST', '/providers', ({ res, user, body }) => sendJson(res, 201, { id: providers.create(body, user.id) }));
+  admin('POST', '/providers/models', async ({ res, body }) => sendJson(res, 200, await providers.lookupModels(body)));
   admin('PUT', '/providers/order', ({ res, user, body }) => {
     providers.reorder(Array.isArray(body.ids) ? body.ids : [], user.id);
     sendJson(res, 200, { ok: true });

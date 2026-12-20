@@ -49,7 +49,21 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
 .test-gen-preview { max-width: 100%; max-height: 300px; object-fit: contain; border-radius: 8px; background: var(--panel); border: 1px solid var(--line); }
 .err-pre { white-space: pre-wrap; word-break: break-all; font: 12px/1.5 var(--mono); color: #ffb3a8; background: rgba(255, 93, 93, 0.08); border: 1px solid rgba(255, 93, 93, 0.2); border-radius: 8px; padding: 8px 10px; margin: 0; max-height: 200px; overflow: auto; }
 .log-tabs { display: flex; gap: 8px; flex-wrap: wrap; }
-.log-tabs .btn.on { background: var(--panel-2); border-color: var(--accent); color: var(--text); }
+.log-tabs .btn.on, .mp-tabs .btn.on { background: var(--panel-2); border-color: var(--accent); color: var(--text); }
+.field-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.model-picker { margin-top: 6px; padding: 12px; background: var(--bg-2); border: 1px solid var(--line); border-radius: 10px; display: grid; gap: 10px; }
+.mp-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12px; }
+.mp-bar, .mp-body { display: grid; gap: 8px; }
+.mp-tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+.mp-list { display: flex; flex-wrap: wrap; gap: 6px; max-height: 220px; overflow-y: auto; padding-right: 2px; align-content: flex-start; }
+.mp-item { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 4px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--muted); font: 12px/1.4 var(--mono); cursor: pointer; text-align: left; transition: border-color 0.12s, background 0.12s, color 0.12s; }
+.mp-item:hover { border-color: var(--line-2); color: var(--text); background: var(--panel-2); }
+.mp-item.on { border-color: var(--accent); background: var(--accent-soft); color: var(--text); }
+.mp-check { font-weight: 700; color: var(--faint); }
+.mp-item.on .mp-check { color: var(--accent-2); }
+.mp-id { overflow-wrap: anywhere; }
+.mp-empty { width: 100%; font-size: 12px; padding: 8px 2px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.mp-more { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; }
 .err-cell { max-width: 360px; word-break: break-all; font-size: 12px; color: #ff9b8f; }
 .log-detail summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .log-detail pre { white-space: pre-wrap; word-break: break-all; font: 11px/1.5 var(--mono); color: var(--muted); background: var(--bg-2); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; margin: 6px 0 0; max-height: 220px; overflow: auto; }

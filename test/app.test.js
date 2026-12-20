@@ -206,7 +206,24 @@ describe('本地钱包模式', () => {
     const c = client(t.base);
     await c.login('c@x.test');
     assert.equal((await c.get('/api/admin/overview')).status, 403);
+    assert.equal((await c.post('/api/admin/providers/models', { baseUrl: 'https://good.test/v1', apiKey: 'k' })).status, 403);
     assert.equal((await c.req('POST', '/api/generations', { prompt: 'x' }, { origin: 'https://evil.test' })).status, 403);
+
+    const admin = client(t.base);
+    await admin.login('admin@x.test');
+    const lookup = await admin.post('/api/admin/providers/models', { baseUrl: 'https://good.test/v1', apiKey: 'k' });
+    assert.equal(lookup.status, 200);
+    assert.equal(lookup.data.ok, true);
+    assert.deepEqual(lookup.data.models, ['img-1']);
+    assert.deepEqual(lookup.data.imageModels, ['img-1']);
+
+    // 静态文件支持 ETag / 304
+    const first = await fetch(`${t.base}/admin`);
+    assert.equal(first.status, 200);
+    const etag = first.headers.get('etag');
+    assert.ok(etag);
+    const second = await fetch(`${t.base}/admin`, { headers: { 'if-none-match': etag } });
+    assert.equal(second.status, 304);
   });
 });
 
@@ -292,5 +309,48 @@ describe('通行证模式', () => {
     for (let i = 0; i < 100 && t.db.prepare("SELECT COUNT(*) AS n FROM generations WHERE status IN ('queued','running')").get().n; i += 1) {
       await new Promise((res) => setTimeout(res, 30));
     }
+  });
+
+  test('/api/me 不阻塞在远程通行证查询，/api/me/balance 复用在途请求返回最新余额', async (t2) => {
+    let remoteGetUserCalls = 0;
+    let slowBalance = 88;
+    const fetchImpl = async (url) => {
+      const path = new URL(String(url)).pathname;
+      if (path === '/oauth/token') return Response.json({ user: { id: 88, email: 'slow@x.test', displayName: '慢查' }, balance: 10 });
+      if (path === '/api/apps/v1/users/88') {
+        remoteGetUserCalls += 1;
+        await new Promise((res) => setTimeout(res, 220));
+        return Response.json({ user: { id: 88 }, balance: slowBalance });
+      }
+      return Response.json({ error: { message: 'no' } }, { status: 404 });
+    };
+    const app = await startApp({ PASS_URL: 'https://pass.test', PASS_CLIENT_ID: 'image', PASS_CLIENT_SECRET: 's3cret' }, fetchImpl);
+    t2.after(() => app.close());
+
+    const login = await fetch(`${app.base}/auth/login?return=/`, { redirect: 'manual' });
+    const state = new URL(login.headers.get('location')).searchParams.get('state');
+    const stateCookie = login.headers.getSetCookie()[0].split(';')[0];
+    const cb = await fetch(`${app.base}/auth/callback?code=abc&state=${state}`, { redirect: 'manual', headers: { cookie: stateCookie } });
+    const session = cb.headers.getSetCookie().find((c) => c.startsWith('xy_session=')).split(';')[0];
+
+    const c = client(app.base);
+    const t0 = Date.now();
+    const me = await c.req('GET', '/api/me', undefined, { cookie: session });
+    const elapsed = Date.now() - t0;
+    assert.equal(me.status, 200);
+    assert.equal(me.data.user.balance, 10);
+    assert.equal(me.data.balanceStale, true);
+    assert.ok(elapsed < 150, `/api/me 应立即返回缓存余额，实际耗时 ${elapsed}ms`);
+
+    const bal = await c.req('GET', '/api/me/balance', undefined, { cookie: session });
+    assert.equal(bal.status, 200);
+    assert.equal(bal.data.balance, 88);
+    assert.equal(remoteGetUserCalls, 1);
+
+    // 30 秒缓存期内再次访问 /api/me 不再标记 stale，也不重复请求通行证
+    const me2 = await c.req('GET', '/api/me', undefined, { cookie: session });
+    assert.equal(me2.data.user.balance, 88);
+    assert.equal(me2.data.balanceStale, false);
+    assert.equal(remoteGetUserCalls, 1);
   });
 });

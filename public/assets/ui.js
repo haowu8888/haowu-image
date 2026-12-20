@@ -178,6 +178,9 @@ export function renderTopbar(me, active) {
         toastError(error);
       }
     };
+    if (me.balanceStale) {
+      api('/api/me/balance').then((r) => setBalance(r.balance)).catch(() => {});
+    }
   } else {
     $('#login').onclick = () => login(me);
   }

@@ -14,19 +14,39 @@ export function createWallet(db, pass) {
     return balance;
   };
   const refreshedAt = new Map();
+  const inflight = new Map();
 
   if (pass) {
+    function syncRemote(user) {
+      const existing = inflight.get(user.id);
+      if (existing) return existing;
+      const task = pass.getUser(user.pass_user_id)
+        .then((res) => {
+          refreshedAt.set(user.id, Date.now());
+          return setCache(user.id, res.balance);
+        })
+        .catch(() => {
+          // 失败也短暂节流，避免通行证抖动时每个请求反复打 10s 超时
+          refreshedAt.set(user.id, Date.now());
+          return user.balance;
+        })
+        .finally(() => inflight.delete(user.id));
+      inflight.set(user.id, task);
+      return task;
+    }
+
     return {
       remote: true,
-      async balance(user, { force = false } = {}) {
+      isStale(user) {
+        return Date.now() - (refreshedAt.get(user.id) || 0) >= BALANCE_TTL_MS;
+      },
+      async balance(user, { force = false, background = false } = {}) {
         const last = refreshedAt.get(user.id) || 0;
-        if (!force && Date.now() - last < BALANCE_TTL_MS) return user.balance;
-        refreshedAt.set(user.id, Date.now());
-        try {
-          return setCache(user.id, (await pass.getUser(user.pass_user_id)).balance);
-        } catch {
-          return user.balance;
-        }
+        const stale = Date.now() - last >= BALANCE_TTL_MS;
+        if (!force && !stale) return user.balance;
+        const task = syncRemote(user);
+        if (background && !force) return user.balance;
+        return task;
       },
       async consume(user, amount, idemKey, note) {
         if (amount <= 0) return user.balance;
@@ -52,6 +72,7 @@ export function createWallet(db, pass) {
   const balanceOf = (userId) => db.prepare('SELECT balance FROM users WHERE id = ?').get(userId).balance;
   return {
     remote: false,
+    isStale: () => false,
     async balance(user) {
       return balanceOf(user.id);
     },

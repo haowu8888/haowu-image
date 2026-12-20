@@ -224,3 +224,47 @@ test('test() 能识别 CLIProxyAPI 响应头，testGenerate() 返回预览图并
   assert.equal(row.ok, 1);
   assert.equal(row.model, 'gemini-3-pro-image-preview');
 });
+
+test('lookupModels() 支持未保存的临时地址/密钥和已保存接口复用密钥，返回全部与疑似生图模型', async (t) => {
+  const seen = [];
+  const fetchImpl = async (url, init = {}) => {
+    seen.push({ url: String(url), auth: init.headers?.Authorization });
+    if (String(url).startsWith('https://err.test')) return new Response('bad gateway', { status: 502 });
+    return new Response(JSON.stringify({
+      data: [
+        { id: 'gpt-4o' },
+        { id: 'gpt-image-2.6-flare' },
+        { id: 'flux-pro' },
+        { id: 'gpt-image-2.6-flare' },
+        { id: 'claude-sonnet' }
+      ]
+    }), {
+      status: 200,
+      headers: { 'content-type': 'application/json', 'x-cpa-version': '1.2.3' }
+    });
+  };
+  const { providers, ids } = setup(t, [{ name: 'saved', baseUrl: 'https://saved.test/v1', apiKey: 'saved-secret', models: 'gpt-image-2.6-flare' }], { fetchImpl });
+
+  // 新建接口尚未保存时直接传 baseUrl + apiKey 查找
+  const fresh = await providers.lookupModels({ baseUrl: 'https://new.test/v1/', apiKey: 'temp-key' });
+  assert.equal(fresh.ok, true);
+  assert.equal(fresh.detected, 'CLIProxyAPI');
+  assert.equal(fresh.total, 4);
+  assert.deepEqual(fresh.models, ['gpt-4o', 'gpt-image-2.6-flare', 'flux-pro', 'claude-sonnet']);
+  assert.deepEqual(fresh.imageModels, ['gpt-image-2.6-flare', 'flux-pro']);
+  assert.deepEqual(seen[0], { url: 'https://new.test/v1/models', auth: 'Bearer temp-key' });
+
+  // 已保存接口留空密钥时复用已存密钥
+  const byId = await providers.lookupModels({ id: ids[0] });
+  assert.equal(byId.ok, true);
+  assert.deepEqual(seen[1], { url: 'https://saved.test/v1/models', auth: 'Bearer saved-secret' });
+
+  // 上游失败返回 ok: false
+  const failed = await providers.lookupModels({ baseUrl: 'https://err.test/v1', apiKey: 'k' });
+  assert.equal(failed.ok, false);
+  assert.match(failed.error, /502/);
+
+  // 校验非法地址与不存在 ID
+  await assert.rejects(() => providers.lookupModels({ baseUrl: 'not-a-url', apiKey: 'k' }), { status: 400 });
+  await assert.rejects(() => providers.lookupModels({ id: 9999 }), { status: 404 });
+});

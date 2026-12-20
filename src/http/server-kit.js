@@ -1,8 +1,14 @@
-import { createReadStream, statSync } from 'node:fs';
+import { createReadStream, readFileSync, statSync } from 'node:fs';
 import { extname, join, normalize, sep } from 'node:path';
+import { gzipSync } from 'node:zlib';
 import { AppError, badRequest } from '../shared/errors.js';
 
 const MAX_BODY_BYTES = 64 * 1024;
+const GZIP_MIN_BYTES = 1024;
+const COMPRESSIBLE_EXT = new Set(['.html', '.css', '.js', '.svg', '.json']);
+const acceptsGzip = (req) => /\bgzip\b/i.test(String(req?.headers?.['accept-encoding'] || ''));
+const makeEtag = (stat) => `W/"${stat.size.toString(16)}-${Math.trunc(stat.mtimeMs).toString(16)}"`;
+const matchesEtag = (req, etag) => String(req?.headers?.['if-none-match'] || '').split(',').map((s) => s.trim()).includes(etag);
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
@@ -75,12 +81,19 @@ export async function readBody(req) {
 }
 
 export function sendJson(res, status, data) {
-  const body = JSON.stringify(data);
-  res.writeHead(status, {
+  const raw = Buffer.from(JSON.stringify(data));
+  const useGzip = raw.length >= GZIP_MIN_BYTES && acceptsGzip(res.req);
+  const body = useGzip ? gzipSync(raw, { level: 5 }) : raw;
+  const headers = {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
-    'Content-Length': Buffer.byteLength(body)
-  });
+    'Content-Length': body.length
+  };
+  if (useGzip) {
+    headers['Content-Encoding'] = 'gzip';
+    headers.Vary = 'Accept-Encoding';
+  }
+  res.writeHead(status, headers);
   res.end(body);
 }
 
@@ -146,8 +159,15 @@ export function sendFile(req, res, file, { download, cache = 'private, max-age=3
   } catch {
     return false;
   }
-  const headers = { 'Content-Type': MIME[extname(file)] || 'application/octet-stream', 'Content-Length': stat.size, 'Cache-Control': cache };
+  const etag = makeEtag(stat);
+  const headers = { 'Content-Type': MIME[extname(file)] || 'application/octet-stream', 'Cache-Control': cache, ETag: etag };
   if (download) headers['Content-Disposition'] = `attachment; filename="${download}"`;
+  if (!download && matchesEtag(req, etag)) {
+    res.writeHead(304, headers);
+    res.end();
+    return true;
+  }
+  headers['Content-Length'] = stat.size;
   res.writeHead(200, headers);
   if (req.method === 'HEAD') res.end();
   else createReadStream(file).pipe(res);
@@ -168,11 +188,30 @@ export function serveStatic(req, res, publicDir, pathname) {
   }
   if (!stat.isFile()) return false;
   const ext = extname(file);
-  res.writeHead(200, {
+  const etag = makeEtag(stat);
+  const compressible = COMPRESSIBLE_EXT.has(ext) && stat.size >= GZIP_MIN_BYTES;
+  const headers = {
     'Content-Type': MIME[ext] || 'application/octet-stream',
-    'Content-Length': stat.size,
-    'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=300'
-  });
+    'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=300',
+    ETag: etag
+  };
+  if (compressible) headers.Vary = 'Accept-Encoding';
+  if (matchesEtag(req, etag)) {
+    res.writeHead(304, headers);
+    res.end();
+    return true;
+  }
+  if (compressible && acceptsGzip(req)) {
+    const gz = gzipSync(readFileSync(file), { level: 5 });
+    headers['Content-Encoding'] = 'gzip';
+    headers['Content-Length'] = gz.length;
+    res.writeHead(200, headers);
+    if (req.method === 'HEAD') res.end();
+    else res.end(gz);
+    return true;
+  }
+  headers['Content-Length'] = stat.size;
+  res.writeHead(200, headers);
   if (req.method === 'HEAD') res.end();
   else createReadStream(file).pipe(res);
   return true;

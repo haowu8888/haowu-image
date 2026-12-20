@@ -7,6 +7,7 @@ const state = { me: null, sort: 'new', style: '', items: [], next: null, loading
 init().catch(toastError);
 
 async function init() {
+  const initialGallery = api('/api/gallery?sort=new').catch((err) => ({ __err: err }));
   state.me = await api('/api/me');
   renderTopbar(state.me, 'explore');
   $('#styleFilter').innerHTML = `<button data-style="" class="on">全部风格</button>`
@@ -14,7 +15,15 @@ async function init() {
   $('#sorts').onclick = (e) => pick(e, 'sort');
   $('#styleFilter').onclick = (e) => pick(e, 'style');
   $('#more').onclick = () => load(true);
-  await load();
+  const first = await initialGallery;
+  if (first.__err) {
+    $('#grid').innerHTML = `<div class="empty"><b>作品加载失败</b>${esc(first.__err.message)}
+      <button class="btn sm" type="button" data-retry>重新加载</button></div>`;
+  } else {
+    state.items = first.items;
+    state.next = first.next;
+    render(null);
+  }
   const id = location.hash.slice(1);
   if (id) openById(id);
   // 滚到底自动加载

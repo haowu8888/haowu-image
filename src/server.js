@@ -12,7 +12,9 @@ migrate(db);
 
 const app = createApp({ db, config });
 const server = http.createServer((req, res) => app.handle(req, res));
-server.headersTimeout = 30_000;
+// 高于 OpenResty/Nginx 默认 60s keepalive_timeout，避免长连接提前断开引发偶发卡顿/重试
+server.keepAliveTimeout = 65_000;
+server.headersTimeout = 66_000;
 // 上传参考图可能慢，单个请求给 2 分钟
 server.requestTimeout = 120_000;
 server.listen(config.port, config.host, () => {
