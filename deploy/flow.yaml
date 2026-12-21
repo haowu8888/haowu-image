@@ -39,28 +39,28 @@ stages:
               fi
           - name: 拉取代码
             run: |
-              # 服务器直连 GitHub 常断：先确定目标提交，再经加速地址下载，核对提交号一致才构建，防止代理篡改代码
-              # 取目标提交：直连 GitHub 查（单次 20 秒，卡住就重试）；直连一直不通时让两个加速地址各查一次，两边一致才用
-              WANT=""
+              # 支持触发时直接传入目标提交（FLOW_GIT_COMMIT），避免服务器直连 GitHub 超时；未传时先直连取提交号，直连完全不通时要求两个独立加速源提交号一致才采用
+              WANT="${FLOW_GIT_COMMIT:-}"
               for i in 1 2 3 4 5 6; do
+                [ -n "$WANT" ] && break
                 WANT="$(timeout 20 git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=10 ls-remote "$REPO" "refs/heads/$BRANCH" | cut -f1)"
                 [ -n "$WANT" ] && break
                 echo "直连 GitHub 查询提交号失败（$i/6）"; sleep 3
               done
               for i in 1 2 3; do
                 [ -n "$WANT" ] && break
-                A="$(timeout 30 git ls-remote "https://ghfast.top/$REPO" "refs/heads/$BRANCH" | cut -f1)"
-                B="$(timeout 30 git ls-remote "https://gh-proxy.com/$REPO" "refs/heads/$BRANCH" | cut -f1)"
+                A="$(timeout 30 git ls-remote "https://ghfast.top/$REPO" "refs/heads/$BRANCH" 2>/dev/null | cut -f1)" || true
+                B="$(timeout 30 git ls-remote "https://gh-proxy.com/$REPO" "refs/heads/$BRANCH" 2>/dev/null | cut -f1)" || true
                 if [ -n "$A" ] && [ "$A" = "$B" ]; then WANT="$A"; echo "直连不通，两个加速地址查到的提交一致"; else echo "加速地址查询失败或不一致（$i/3）：${A:-无} / ${B:-无}"; sleep 5; fi
               done
               [ -n "$WANT" ] || { echo "无法获取 $BRANCH 的提交号（直连 GitHub 和加速地址都失败）"; exit 1; }
               echo "目标提交 $WANT"
               rm -rf src && git init -q src
-              for url in "https://ghfast.top/$REPO" "https://gh-proxy.com/$REPO" "$REPO"; do
+              for url in "https://gh-proxy.com/$REPO" "https://ghfast.top/$REPO" "$REPO"; do
                 if timeout 300 git -C src -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 fetch -q --depth 1 "$url" "$WANT" 2>/dev/null \
                   || timeout 300 git -C src -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 fetch -q --depth 1 "$url" "$BRANCH"; then
                   [ "$(git -C src rev-parse FETCH_HEAD)" = "$WANT" ] && { echo "已从 ${url%%/https*} 拉取"; break; }
-                  echo "$url 返回的提交与 GitHub 不一致，跳过"
+                  echo "$url 返回的提交与目标提交不一致，跳过"
                 fi
                 [ "$url" = "$REPO" ] && { echo "拉取代码失败"; exit 1; }
               done
