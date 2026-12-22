@@ -110,6 +110,7 @@ async function openById(id) {
   openLightbox(item, {
     me: state.me,
     hashKey: id,
+    items: state.items,
     onChange: (it) => {
       const card = $(`.card[data-id="${CSS.escape(it.id)}"] .lk`);
       if (card) card.innerHTML = `${icons.heart}${it.likes}`;

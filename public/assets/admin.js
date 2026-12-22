@@ -1,6 +1,6 @@
 import { logs } from './admin-logs.js';
 import { providers } from './admin-providers.js';
-import { $, $$, api, confirmDialog, esc, formatTime, promptDialog, renderTopbar, styleArt, toast, toastError } from './ui.js';
+import { $, $$, api, confirmDialog, copyText, esc, formatTime, promptDialog, renderTopbar, styleArt, toast, toastError } from './ui.js';
 
 const view = $('#view');
 const VIEWS = { overview, providers, logs, styles, settings, works, users };
@@ -129,7 +129,7 @@ function styleForm(s) {
 
 // ---------- 价格与规则 ----------
 async function settings() {
-  const s = await api('/api/admin/settings');
+  const [s, gwKeys] = await Promise.all([api('/api/admin/settings'), api('/api/admin/gateway-keys')]);
   const L = s.limits;
   view.innerHTML = `
     <h2>价格与规则</h2>
@@ -169,13 +169,47 @@ async function settings() {
       </div>
       <div class="toolbar"><button class="btn primary">保存</button><button class="btn" type="button" id="chatTest">测试</button><span id="chatOut" class="muted"></span></div>
     </form>
-    <form class="panel" id="fGateway"><h3>统一生图网关（OpenAI 兼容）<small class="muted">供 article 等内部流水线直连，复用本站多接口轮换与失败冷却</small></h3>
-      <div class="form-grid">
-        <label class="field"><span>接口地址（IMAGE_API_BASE）</span><input class="input" value="${esc(`${location.origin}/v1`)}" readonly></label>
-        <label class="field"><span>网关密钥${s.gateway?.hasKey ? `（当前 ${esc(s.gateway.apiKey)}，留空不改）` : s.gatewayEnvConfigured ? '（当前已通过环境变量配置）' : '（未配置）'}</span><input class="input" name="apiKey" type="text" autocomplete="off" placeholder="留空不改，或点击生成随机密钥"></label>
+    <div class="panel" id="pGateway">
+      <div class="panel-head">
+        <h3>统一生图网关（多密钥管理）</h3>
+        <div class="toolbar">
+          <button class="btn sm" type="button" id="gwCopyBase">复制接口地址</button>
+          <button class="btn sm primary" type="button" id="gwAddKey">创建新密钥</button>
+        </div>
       </div>
-      <p class="hint">支持 <code>POST /v1/images/generations</code>、<code>POST /v1/images/edits</code> 与 <code>GET /v1/models</code>，请求头带 <code>Authorization: Bearer &lt;密钥&gt;</code>，<code>model</code> 填 <code>auto</code> 走全接口轮换。</p>
-      <div class="toolbar"><button class="btn primary">保存网关密钥</button><button class="btn" type="button" id="gwGen">生成随机密钥</button>${s.gateway?.hasKey ? '<button class="btn danger" type="button" id="gwClear">清空后台密钥</button>' : ''}</div>
+      <p class="hint" style="margin-top:0">接口地址：<code>${esc(`${location.origin}/v1`)}</code> · 支持 <code>POST /v1/images/generations</code>、<code>POST /v1/images/edits</code> 与 <code>GET /v1/models</code>，请求头带 <code>Authorization: Bearer &lt;密钥&gt;</code>，<code>model</code> 填 <code>auto</code> 走全接口轮换。</p>
+      <div id="gwNewKeyBox" hidden></div>
+      ${gwKeys.items.length ? `<div class="table-wrap"><table class="tbl">
+        <thead><tr><th>项目 / 名称</th><th>密钥</th><th class="num">限流(/分)</th><th class="num">总调用</th><th class="num">成功</th><th class="num">失败</th><th>最近使用</th><th>状态</th><th></th></tr></thead>
+        <tbody>${gwKeys.items.map((k) => `<tr>
+          <td><b>${esc(k.name)}</b></td>
+          <td><code>${esc(k.keyPreview)}</code></td>
+          <td class="num">${k.rpmLimit || '不限'}</td>
+          <td class="num">${k.totalCalls}</td>
+          <td class="num num-ok">${k.okCalls}</td>
+          <td class="num ${k.failedCalls ? 'num-bad' : ''}">${k.failedCalls}</td>
+          <td class="muted">${k.lastUsedAt ? esc(formatTime(k.lastUsedAt)) : '—'}</td>
+          <td>${k.enabled ? '<span class="pill ok">启用</span>' : '<span class="pill">停用</span>'}</td>
+          <td><div class="toolbar" style="flex-wrap:nowrap">
+            <button class="btn sm" type="button" data-gw-edit="${k.id}">编辑</button>
+            <button class="btn sm" type="button" data-gw-toggle="${k.id}" data-v="${k.enabled ? 0 : 1}">${k.enabled ? '停用' : '启用'}</button>
+            <button class="btn sm danger" type="button" data-gw-del="${k.id}">删除</button>
+          </div></td>
+        </tr>`).join('')}</tbody>
+      </table></div>` : '<div class="muted" style="padding:8px 0">还没有创建项目密钥，点击右上角「创建新密钥」为各调用方分配独立密钥与限流。</div>'}
+      ${(gwKeys.envConfigured || s.gateway?.hasKey) ? `<div class="toolbar" style="margin-top:12px">
+        ${gwKeys.envConfigured ? '<span class="pill">已兼容环境变量 GATEWAY_API_KEYS</span>' : ''}
+        ${s.gateway?.hasKey ? `<span class="pill">旧版主密钥：${esc(s.gateway.apiKey)}</span><button class="btn sm danger" type="button" id="gwClear">清空旧版主密钥</button>` : ''}
+      </div>` : ''}
+    </div>
+    <form class="panel" id="fLogs"><h3>日志保留与定期清理 <small class="muted">每天自动清理超过保留天数的上游调用记录（attempts）与网关日志（gateway_logs）</small></h3>
+      <div class="form-grid">
+        <label class="field"><span>保留天数（0 表示不自动清理）</span><input class="input" name="logRetentionDays" type="number" min="0" max="3650" value="${s.logRetentionDays ?? 90}"></label>
+      </div>
+      <div class="toolbar" style="margin-top:10px">
+        <button class="btn primary">保存保留天数</button>
+        <button class="btn" type="button" id="logsCleanNow">立即清理过期日志</button>
+      </div>
     </form>
     <form class="panel" id="fSafety"><h3>安全提示词 <small class="muted">接在每张图的提示词最后（来自 article 流水线实测版本），留空则不加</small></h3>
       <textarea class="textarea" name="safety" rows="4">${esc(s.safety)}</textarea>
@@ -209,24 +243,90 @@ async function settings() {
     const r = await api('/api/admin/chat/test', { method: 'POST' }).catch((err) => ({ ok: false, error: err.message }));
     $('#chatOut').innerHTML = r.ok ? `<span class="pill ok">可用 ${r.ms}ms</span> 回复：${esc(r.reply)}` : `<span class="pill bad">失败</span> ${esc(r.error)}`;
   };
-  $('#fGateway').onsubmit = async (e) => {
-    e.preventDefault();
-    const apiKey = fd('#fGateway').apiKey.trim();
-    if (!apiKey) return toast('请先填写或生成密钥', 'err');
-    await save({ gateway: { apiKey } });
-    settings();
-  };
-  $('#gwGen').onclick = () => {
-    const bytes = crypto.getRandomValues(new Uint8Array(24));
-    const key = 'xy-gw-' + [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
-    $('#fGateway input[name="apiKey"]').value = key;
+  $('#gwCopyBase').onclick = () => copyText(`${location.origin}/v1`);
+  $('#gwAddKey').onclick = () => gatewayKeyForm(null, (created) => {
+    settings().then(() => {
+      const box = $('#gwNewKeyBox');
+      if (!box) return;
+      box.hidden = false;
+      box.innerHTML = `<div class="key-once">
+        <div><b>新密钥「${esc(created.name)}」已创建</b><span class="muted">请立即复制保存，刷新或离开页面后将无法再次查看完整密钥。</span></div>
+        <div class="toolbar"><code>${esc(created.apiKey)}</code><button class="btn sm primary" type="button" id="gwCopyCreated">复制密钥</button></div>
+      </div>`;
+      $('#gwCopyCreated').onclick = () => copyText(created.apiKey);
+    });
+  });
+  $('#pGateway').onclick = async (e) => {
+    const t = e.target.closest('button[data-gw-edit],button[data-gw-toggle],button[data-gw-del]');
+    if (!t) return;
+    try {
+      if (t.dataset.gwEdit) {
+        const k = gwKeys.items.find((item) => item.id === Number(t.dataset.gwEdit));
+        gatewayKeyForm(k, () => settings());
+      } else if (t.dataset.gwToggle) {
+        await api(`/api/admin/gateway-keys/${t.dataset.gwToggle}`, { method: 'PATCH', body: { enabled: t.dataset.v === '1' } });
+        settings();
+      } else if (t.dataset.gwDel) {
+        if (!(await confirmDialog({ title: '删除这个网关密钥？', message: '使用该密钥的调用方将立即失去访问权限。', ok: '删除', danger: true }))) return;
+        await api(`/api/admin/gateway-keys/${t.dataset.gwDel}`, { method: 'DELETE' });
+        toast('已删除', 'ok');
+        settings();
+      }
+    } catch (err) {
+      toastError(err);
+    }
   };
   $('#gwClear')?.addEventListener('click', async () => {
     await save({ gateway: { clearKey: true } });
     settings();
   });
+  $('#fLogs').onsubmit = (e) => {
+    e.preventDefault();
+    save({ logRetentionDays: Number(fd('#fLogs').logRetentionDays) });
+  };
+  $('#logsCleanNow').onclick = async () => {
+    const days = Number(fd('#fLogs').logRetentionDays);
+    if (!Number.isInteger(days) || days < 1) return toast('请先填写 1–3650 的保留天数', 'err');
+    if (!(await confirmDialog({ title: `立即清理 ${days} 天前的调用日志？`, message: '将永久删除超过该天数的 attempts 与 gateway_logs 记录。', ok: '立即清理', danger: true }))) return;
+    try {
+      const r = await api('/api/admin/logs/cleanup', { method: 'POST', body: { days } });
+      toast(`清理完成：上游调用 ${r.deletedAttempts} 条，网关日志 ${r.deletedGatewayLogs} 条`, 'ok');
+    } catch (err) {
+      toastError(err);
+    }
+  };
   $('#fSafety').onsubmit = (e) => { e.preventDefault(); save(fd('#fSafety')); };
   $('#fNotice').onsubmit = (e) => { e.preventDefault(); save(fd('#fNotice')); };
+}
+
+function gatewayKeyForm(k, onDone) {
+  const d = document.createElement('dialog');
+  d.innerHTML = `<form method="dialog" class="modal">
+    <h3>${k ? '编辑网关密钥' : '创建网关密钥'}</h3>
+    <label class="field"><span>名称 / 项目（≤40 字）</span><input class="input" name="name" value="${esc(k?.name || '')}" placeholder="如：article 流水线" required maxlength="40"></label>
+    <label class="field"><span>每分钟限流（次/分钟，0 表示不限）</span><input class="input" name="rpmLimit" type="number" min="0" max="6000" value="${k?.rpmLimit ?? 0}"></label>
+    <div class="acts"><button class="btn ghost" value="no" formnovalidate>取消</button><button class="btn primary" value="yes">${k ? '保存' : '创建'}</button></div>
+  </form>`;
+  document.body.append(d);
+  const form = $('form', d);
+  form.addEventListener('submit', async (e) => {
+    if (e.submitter?.value !== 'yes') return;
+    e.preventDefault();
+    const f = new FormData(form);
+    const body = { name: f.get('name'), rpmLimit: Number(f.get('rpmLimit') || 0) };
+    try {
+      const res = k
+        ? await api(`/api/admin/gateway-keys/${k.id}`, { method: 'PATCH', body })
+        : await api('/api/admin/gateway-keys', { method: 'POST', body });
+      d.close();
+      toast(k ? '已保存' : '已创建密钥', 'ok');
+      onDone?.(res);
+    } catch (err) {
+      toastError(err);
+    }
+  });
+  d.addEventListener('close', () => d.remove());
+  d.showModal();
 }
 
 // ---------- 作品审核 ----------

@@ -123,7 +123,12 @@ export const icons = {
   redo: I('<path d="M20 7v5h-5"/><path d="M20 12a8 8 0 10-2.3 5.7"/>'),
   image: I('<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="M21 16l-5-5-9 9"/>'),
   star: I('<path d="M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1L3.2 9.5l6.1-.9z"/>'),
-  remix: I('<path d="M4 7h11l-3-3M20 17H9l3 3"/><path d="M15 7a5 5 0 015 5M9 17a5 5 0 01-5-5"/>')
+  remix: I('<path d="M4 7h11l-3-3M20 17H9l3 3"/><path d="M15 7a5 5 0 015 5M9 17a5 5 0 01-5-5"/>'),
+  grid: I('<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>'),
+  batches: I('<rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="3" y="14" width="18" height="6" rx="1.5"/>'),
+  chevLeft: I('<path d="M15 18l-6-6 6-6"/>'),
+  chevRight: I('<path d="M9 18l6-6-6-6"/>'),
+  search: I('<circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/>')
 };
 
 function syncAccount(id) {

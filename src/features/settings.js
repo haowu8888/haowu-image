@@ -17,6 +17,7 @@ export const DEFAULTS = {
   ],
   chat: { baseUrl: '', apiKey: '', model: '' },
   gateway: { apiKey: '' },
+  logRetentionDays: 90,
   safety: SAFE,
   notice: ''
 };
@@ -98,6 +99,10 @@ export function createSettings(db) {
         }
         write('gateway', { apiKey });
         changed.push('gateway');
+      }
+      if (input.logRetentionDays !== undefined) {
+        write('logRetentionDays', int(input.logRetentionDays, 0, 3650, '日志保留天数'));
+        changed.push('logRetentionDays');
       }
       if (input.safety !== undefined) {
         write('safety', String(input.safety).trim().slice(0, 2000));

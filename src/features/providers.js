@@ -4,14 +4,42 @@ import { audit, maskKey, now, shortId } from '../shared/util.js';
 // 717333 等中转站前面有 Cloudflare，不带 User-Agent 会被拦
 const UA = 'Mozilla/5.0 haowu-image';
 const GEN_TIMEOUT_MS = 300_000;
-const COOLDOWN_MS = 120_000;
+const FATAL_COOLDOWN_MS = 15 * 60_000;
+const RATE_LIMIT_BACKOFF_MS = [2 * 60_000, 4 * 60_000, 8 * 60_000, 10 * 60_000];
+const TRANSIENT_BACKOFF_MS = [60_000, 2 * 60_000, 5 * 60_000, 10 * 60_000];
+const STATS_RANGES = { '24h': 86400_000, '7d': 7 * 86400_000, '30d': 30 * 86400_000, all: 0 };
 const PROTOCOLS = new Set(['auto', 'images', 'chat']);
 const DEFAULT_TEST_PROMPT = '一只坐在阳光窗台上的橘猫，温暖简约插画风格';
 const IMAGE_MODEL_RE = /image|img|dall|seedream|flux|banana|imagen|kling|grok|midjourney|\bmj\b|ideogram|wanx|cogview|recraft|kolors|jimeng|sd3|sdxl|stable-diffusion|kontext|hidream|bagel/i;
+const FATAL_ERR_RE = /invalid[_\s-]*api[_\s-]*key|unauthorized|authentication|insufficient[_\s-]*quota|quota[_\s-]*exceeded|billing|account.*disabled|余额不足|欠费|无效.*密钥/i;
+const RATE_LIMIT_ERR_RE = /rate[_\s-]*limit|too many requests|限流|请求过于频繁|频率限制/i;
 const ASPECT_RATIOS = [
   ['1:1', 1], ['2:3', 2 / 3], ['3:2', 3 / 2], ['3:4', 3 / 4], ['4:3', 4 / 3],
   ['4:5', 4 / 5], ['5:4', 5 / 4], ['9:16', 9 / 16], ['16:9', 16 / 9], ['21:9', 21 / 9]
 ];
+
+function classifyFailure(err) {
+  const status = err?.status;
+  const msg = String(err?.message || err || '');
+  if ([401, 402, 403].includes(status) || FATAL_ERR_RE.test(msg)) {
+    return { level: 'fatal', label: '鉴权/欠费', reason: msg.slice(0, 120) };
+  }
+  if (status === 429 || RATE_LIMIT_ERR_RE.test(msg)) {
+    return { level: 'rate_limit', label: '触发限流', reason: msg.slice(0, 120) };
+  }
+  return { level: 'transient', label: '临时异常', reason: msg.slice(0, 120) };
+}
+
+function cooldownDuration(level, strikes) {
+  if (level === 'fatal') return FATAL_COOLDOWN_MS;
+  const table = level === 'rate_limit' ? RATE_LIMIT_BACKOFF_MS : TRANSIENT_BACKOFF_MS;
+  return table[Math.min(Math.max(strikes - 1, 0), table.length - 1)];
+}
+
+function rangeSince(range) {
+  const ms = STATS_RANGES[range] ?? 0;
+  return ms ? new Date(Date.now() - ms).toISOString() : null;
+}
 
 function sizeToAspectRatio(size) {
   const m = /^(\d{3,4})x(\d{3,4})$/i.exec(String(size || '').trim());
@@ -197,7 +225,7 @@ function createRotation(cooldown) {
     const index = providers.findIndex((p) => p.id === lastProviderId);
     const groups = rotateAfter(providers, index).map(modelsFor);
     const nowMs = Date.now();
-    const cooling = (c) => cooldown.get(c.key) > nowMs;
+    const cooling = (c) => (cooldown.get(c.key)?.until || 0) > nowMs;
     const ordered = [
       ...interleave(groups.map((group) => group.filter((c) => !cooling(c)))),
       ...interleave(groups.map((group) => group.filter(cooling)))
@@ -379,18 +407,115 @@ export function createProviders(db, { fetchImpl = fetch } = {}) {
     },
     generateOnce,
     generateOnceDetailed,
-    markFailed: (c) => cooldown.set(c.key, Date.now() + COOLDOWN_MS),
+    markFailed(c, err) {
+      const prev = cooldown.get(c.key);
+      const strikes = (prev?.strikes || 0) + 1;
+      const info = classifyFailure(err);
+      const ms = cooldownDuration(info.level, strikes);
+      cooldown.set(c.key, { until: Date.now() + ms, level: info.level, label: info.label, reason: info.reason, strikes });
+    },
     markOk: (c) => cooldown.delete(c.key),
+    clearCooldown(providerId, adminId) {
+      if (providerId !== undefined && providerId !== null) {
+        if (!get(providerId)) throw notFound('接口不存在');
+        const prefix = `${providerId}:`;
+        for (const key of cooldown.keys()) if (key.startsWith(prefix)) cooldown.delete(key);
+        audit(db, adminId, 'provider.reset_cooldown', { id: providerId });
+        return;
+      }
+      cooldown.clear();
+      audit(db, adminId, 'provider.reset_cooldown', { all: true });
+    },
     hostOf,
 
-    forAdmin() {
+    forAdmin({ range = 'all' } = {}) {
       const t = Date.now();
-      return list().map((p) => ({
-        id: p.id, name: p.name, baseUrl: p.base_url, apiKey: maskKey(p.api_key), models: p.models,
-        protocol: p.protocol || 'auto',
-        enabled: Boolean(p.enabled), supportsEdit: Boolean(p.supports_edit), sort: p.sort,
-        cooling: p.models.split(',').filter((m) => cooldown.get(`${p.id}:${m}`) > t)
-      }));
+      const since = rangeSince(range);
+      const whereTime = since ? 'AND created_at >= ?' : '';
+      const timeArgs = since ? [since] : [];
+      const rows = db.prepare(`
+        SELECT provider_id,
+               COUNT(*) AS total,
+               COALESCE(SUM(CASE WHEN ok != 0 THEN 1 ELSE 0 END), 0) AS ok,
+               COALESCE(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END), 0) AS failed,
+               CAST(AVG(CASE WHEN ok != 0 THEN ms END) AS INTEGER) AS avgMs
+        FROM attempts
+        WHERE provider_id IS NOT NULL ${whereTime}
+        GROUP BY provider_id
+      `).all(...timeArgs);
+      const byId = new Map(rows.map((r) => [r.provider_id, { total: r.total, ok: r.ok, failed: r.failed, avgMs: r.avgMs ?? null }]));
+
+      const modelRows = db.prepare(`
+        SELECT provider_id,
+               model,
+               COUNT(*) AS total,
+               COALESCE(SUM(CASE WHEN ok != 0 THEN 1 ELSE 0 END), 0) AS ok,
+               COALESCE(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END), 0) AS failed,
+               CAST(AVG(CASE WHEN ok != 0 THEN ms END) AS INTEGER) AS avgMs,
+               MAX(created_at) AS lastAt,
+               (SELECT a2.error FROM attempts a2
+                WHERE a2.provider_id = attempts.provider_id AND a2.model = attempts.model AND a2.ok = 0 ${since ? 'AND a2.created_at >= ?' : ''}
+                ORDER BY a2.id DESC LIMIT 1) AS lastError
+        FROM attempts
+        WHERE provider_id IS NOT NULL ${whereTime}
+        GROUP BY provider_id, model
+        ORDER BY total DESC, model ASC
+      `).all(...(since ? [since, since] : []));
+      const modelsById = new Map();
+      for (const r of modelRows) {
+        let arr = modelsById.get(r.provider_id);
+        if (!arr) {
+          arr = [];
+          modelsById.set(r.provider_id, arr);
+        }
+        arr.push({
+          model: r.model,
+          total: r.total,
+          ok: r.ok,
+          failed: r.failed,
+          avgMs: r.avgMs ?? null,
+          lastAt: r.lastAt,
+          lastError: r.lastError || ''
+        });
+      }
+
+      return list().map((p) => {
+        const coolingDetails = [];
+        for (const m of p.models.split(',')) {
+          const entry = cooldown.get(`${p.id}:${m}`);
+          if (entry && entry.until > t) {
+            coolingDetails.push({
+              model: m,
+              level: entry.level,
+              label: entry.label,
+              reason: entry.reason,
+              strikes: entry.strikes,
+              remainingSec: Math.max(1, Math.ceil((entry.until - t) / 1000))
+            });
+          }
+        }
+        return {
+          id: p.id, name: p.name, baseUrl: p.base_url, apiKey: maskKey(p.api_key), models: p.models,
+          protocol: p.protocol || 'auto',
+          enabled: Boolean(p.enabled), supportsEdit: Boolean(p.supports_edit), sort: p.sort,
+          cooling: coolingDetails.map((c) => c.model),
+          coolingDetails,
+          stats: byId.get(p.id) || { total: 0, ok: 0, failed: 0, avgMs: null },
+          modelStats: modelsById.get(p.id) || []
+        };
+      });
+    },
+    callSummary({ range = 'all' } = {}) {
+      const since = rangeSince(range);
+      const row = db.prepare(`
+        SELECT COUNT(*) AS total,
+               COALESCE(SUM(CASE WHEN ok != 0 THEN 1 ELSE 0 END), 0) AS ok,
+               COALESCE(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END), 0) AS failed,
+               CAST(AVG(CASE WHEN ok != 0 THEN ms END) AS INTEGER) AS avgMs
+        FROM attempts
+        ${since ? 'WHERE created_at >= ?' : ''}
+      `).get(...(since ? [since] : []));
+      return { total: row?.total || 0, ok: row?.ok || 0, failed: row?.failed || 0, avgMs: row?.avgMs ?? null };
     },
     create(input, adminId) {
       const v = validate(input);
@@ -472,6 +597,23 @@ export function createProviders(db, { fetchImpl = fetch } = {}) {
         total: ids.length,
         missing
       };
+    },
+    /** 批量测试所有接口连通性（受控并发 5） */
+    async testAll({ onlyEnabled = false } = {}) {
+      const targets = list().filter((p) => !onlyEnabled || p.enabled);
+      const results = new Array(targets.length);
+      let cursor = 0;
+      const worker = async () => {
+        while (cursor < targets.length) {
+          const idx = cursor;
+          cursor += 1;
+          const p = targets[idx];
+          const res = await this.test(p.id);
+          results[idx] = { id: p.id, name: p.name, enabled: Boolean(p.enabled), ...res };
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(5, targets.length) }, worker));
+      return results;
     },
     /** 真实测试生图：调一次指定接口并校验返回图片，返回内存缩略图与详细结果，记录到 attempts */
     async testGenerate(id, { model, prompt, size } = {}, images) {

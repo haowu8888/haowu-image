@@ -36,7 +36,7 @@ async function renderGateway(cursor, filters) {
       <select class="input" name="mode" style="min-width:110px">
         ${[['', '全部模式'], ['text', '文生图'], ['edit', '参考图改图']].map(([v, t]) => `<option value="${v}" ${filters.mode === v ? 'selected' : ''}>${t}</option>`).join('')}
       </select>
-      <input class="input" name="q" value="${esc(filters.q || '')}" placeholder="请求 ID / 接口 / 模型 / 提示词 / 报错">
+      <input class="input" name="q" value="${esc(filters.q || '')}" placeholder="请求 ID / 密钥名 / 接口 / 模型 / 提示词 / 报错">
       <button class="btn">筛选</button>
       <button class="btn ghost" type="button" id="gwRefresh">刷新</button>
     </form>
@@ -46,7 +46,7 @@ async function renderGateway(cursor, filters) {
       </tr></thead><tbody>
         ${r.items.map((item) => `<tr>
           <td class="muted" style="white-space:nowrap">${esc(formatTime(item.createdAt))}</td>
-          <td><div><code>${esc(item.id)}</code></div><div class="muted">req: ${esc(item.requestedModel)}</div></td>
+          <td><div><code>${esc(item.id)}</code>${item.keyName ? ` <span class="pill">${esc(item.keyName)}</span>` : ''}</div><div class="muted">req: ${esc(item.requestedModel)}</div></td>
           <td style="white-space:nowrap"><span class="pill">${item.mode === 'edit' ? `改图(${item.refCount})` : '文生图'}</span> <span class="muted">${esc(item.size)}${item.n > 1 ? ` ×${item.n}` : ''}</span></td>
           <td>${item.provider ? `<div>${esc(item.provider)}</div><div class="muted">${esc(item.model)}</div>` : '<span class="muted">—</span>'}</td>
           <td class="num">${item.attemptsCount}</td>

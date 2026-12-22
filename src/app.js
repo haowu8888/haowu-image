@@ -173,7 +173,19 @@ export function createApp({ db, config, fetchImpl = fetch, log = console }) {
 
   r('GET', '/api/generations', ({ res, user, url }) => {
     auth.require(user);
-    sendJson(res, 200, gallery.mine(user, { cursor: url.searchParams.get('cursor'), limit: url.searchParams.get('limit') }));
+    sendJson(res, 200, gallery.mine(user, {
+      cursor: url.searchParams.get('cursor'),
+      limit: url.searchParams.get('limit'),
+      q: url.searchParams.get('q'),
+      styleId: url.searchParams.get('style'),
+      mode: url.searchParams.get('mode'),
+      onlyPublic: url.searchParams.get('public') === '1'
+    }));
+  });
+
+  r('DELETE', '/api/generations/failed', ({ res, user }) => {
+    auth.require(user);
+    sendJson(res, 200, { ok: true, ...gallery.clearFailed(user) });
   });
 
   // 轮询：前端把还没出结果的 ID 发过来，拿最新状态和排队位置
@@ -273,9 +285,20 @@ export function createApp({ db, config, fetchImpl = fetch, log = console }) {
   });
   admin('POST', '/chat/test', async ({ res }) => sendJson(res, 200, await enhancer.test()));
 
-  admin('GET', '/providers', ({ res }) => sendJson(res, 200, { items: providers.forAdmin() }));
+  admin('GET', '/providers', ({ res, url }) => {
+    const rawRange = String(url.searchParams.get('range') || 'all');
+    const range = ['24h', '7d', '30d', 'all'].includes(rawRange) ? rawRange : 'all';
+    sendJson(res, 200, {
+      range,
+      items: providers.forAdmin({ range }),
+      summary: providers.callSummary({ range })
+    });
+  });
   admin('POST', '/providers', ({ res, user, body }) => sendJson(res, 201, { id: providers.create(body, user.id) }));
   admin('POST', '/providers/models', async ({ res, body }) => sendJson(res, 200, await providers.lookupModels(body)));
+  admin('POST', '/providers/test-all', async ({ res, body }) => sendJson(res, 200, {
+    items: await providers.testAll({ onlyEnabled: Boolean(body.onlyEnabled) })
+  }));
   admin('PUT', '/providers/order', ({ res, user, body }) => {
     providers.reorder(Array.isArray(body.ids) ? body.ids : [], user.id);
     sendJson(res, 200, { ok: true });
@@ -288,8 +311,35 @@ export function createApp({ db, config, fetchImpl = fetch, log = console }) {
     providers.remove(Number(params.id), user.id);
     sendJson(res, 200, { ok: true });
   });
+  admin('POST', '/providers/:id/reset-cooldown', ({ res, user, params }) => {
+    providers.clearCooldown(Number(params.id), user.id);
+    sendJson(res, 200, { ok: true });
+  });
   admin('POST', '/providers/:id/test', async ({ res, params }) => sendJson(res, 200, await providers.test(Number(params.id))));
   admin('POST', '/providers/:id/test-generate', async ({ res, params, body }) => sendJson(res, 200, await providers.testGenerate(Number(params.id), body, images)));
+
+  admin('GET', '/gateway-keys', ({ res }) => sendJson(res, 200, {
+    items: gateway.listKeys(),
+    envConfigured: gateway.hasEnvKeys(),
+    legacyKey: settings.forAdmin().gateway
+  }));
+  admin('POST', '/gateway-keys', ({ res, user, body }) => sendJson(res, 201, gateway.createKey(body, user.id)));
+  admin('PATCH', '/gateway-keys/:id', ({ res, user, params, body }) => {
+    gateway.updateKey(Number(params.id), body, user.id);
+    sendJson(res, 200, { ok: true });
+  });
+  admin('DELETE', '/gateway-keys/:id', ({ res, user, params }) => {
+    gateway.removeKey(Number(params.id), user.id);
+    sendJson(res, 200, { ok: true });
+  });
+
+  admin('POST', '/logs/cleanup', ({ res, user, body }) => {
+    const rawDays = body.days !== undefined && body.days !== '' ? Number(body.days) : settings.get('logRetentionDays');
+    if (!Number.isInteger(rawDays) || rawDays < 1 || rawDays > 3650) throw badRequest('清理天数应为 1–3650 的整数');
+    const result = purgeOldLogs(rawDays);
+    audit(db, user.id, 'logs.cleanup', { days: rawDays, ...result });
+    sendJson(res, 200, { ok: true, days: rawDays, ...result });
+  });
 
   admin('GET', '/gateway-logs', ({ res, url }) => {
     const where = ['1 = 1'];
@@ -300,8 +350,8 @@ export function createApp({ db, config, fetchImpl = fetch, log = console }) {
     if (['text', 'edit'].includes(mode)) { where.push('mode = ?'); args.push(mode); }
     const q = (url.searchParams.get('q') || '').trim();
     if (q) {
-      where.push('(id = ? OR prompt LIKE ? OR provider LIKE ? OR model LIKE ? OR requested_model LIKE ? OR error LIKE ?)');
-      args.push(q, `%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`);
+      where.push('(id = ? OR prompt LIKE ? OR provider LIKE ? OR model LIKE ? OR requested_model LIKE ? OR error LIKE ? OR key_name LIKE ?)');
+      args.push(q, `%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`);
     }
     const offset = Math.max(0, Number(url.searchParams.get('cursor')) || 0);
     const rows = db.prepare(`
@@ -312,6 +362,7 @@ export function createApp({ db, config, fetchImpl = fetch, log = console }) {
       items: rows.slice(0, 50).map((r) => ({
         id: r.id, mode: r.mode, prompt: r.prompt, requestedModel: r.requested_model, size: r.size, n: r.n,
         refCount: r.ref_count, status: r.status, provider: r.provider, model: r.model,
+        keyId: r.key_id ?? null, keyName: r.key_name || '',
         attemptsCount: r.attempts_count, durationMs: r.duration_ms, error: r.error, createdAt: r.created_at,
         attempts: attemptsOf.all(`gw:${r.id}`).map((a) => ({
           id: a.id, provider: a.provider, model: a.model, ok: Boolean(a.ok), ms: a.ms, error: a.error, createdAt: a.created_at
@@ -451,21 +502,22 @@ export function createApp({ db, config, fetchImpl = fetch, log = console }) {
   });
 
   r('POST', '/v1/images/generations', async ({ req, res, body }) => {
-    gateway.authorize(req);
+    const gwAuth = gateway.authorize(req);
     const out = await gateway.generate({
       prompt: body.prompt,
       model: body.model,
       size: body.size,
       n: body.n,
       minSide: body.min_side,
-      expectPortrait: body.expect_portrait
+      expectPortrait: body.expect_portrait,
+      auth: gwAuth
     });
     for (const [k, v] of Object.entries(out.headers)) res.setHeader(k, v);
     sendJson(res, 200, out.body);
   });
 
   r('POST', '/v1/images/edits', async ({ req, res }) => {
-    gateway.authorize(req);
+    const gwAuth = gateway.authorize(req);
     const contentType = String(req.headers['content-type'] || '');
     if (!contentType.toLowerCase().includes('multipart/form-data')) {
       throw badRequest('edits 接口需要使用 multipart/form-data 提交');
@@ -501,7 +553,8 @@ export function createApp({ db, config, fetchImpl = fetch, log = console }) {
       n: field('n') ? Number(field('n')) : 1,
       rawRefs,
       minSide: field('min_side') ? Number(field('min_side')) : undefined,
-      expectPortrait: boolField('expect_portrait')
+      expectPortrait: boolField('expect_portrait'),
+      auth: gwAuth
     });
     for (const [k, v] of Object.entries(out.headers)) res.setHeader(k, v);
     sendJson(res, 200, out.body);
@@ -551,7 +604,14 @@ export function createApp({ db, config, fetchImpl = fetch, log = console }) {
     }
   }
 
-  // 每天清理：过期会话、30 天前且没被排队任务用到的参考图
+  function purgeOldLogs(days) {
+    const cutoff = new Date(Date.now() - days * 86400_000).toISOString();
+    const deletedAttempts = db.prepare('DELETE FROM attempts WHERE created_at < ?').run(cutoff).changes;
+    const deletedGatewayLogs = db.prepare('DELETE FROM gateway_logs WHERE created_at < ?').run(cutoff).changes;
+    return { deletedAttempts, deletedGatewayLogs };
+  }
+
+  // 每天清理：过期会话、30 天前且没被排队任务用到的参考图、以及超过保留天数的调用日志
   function cleanup() {
     auth.purgeExpired();
     const cutoff = new Date(Date.now() - 30 * 86400_000).toISOString();
@@ -560,6 +620,13 @@ export function createApp({ db, config, fetchImpl = fetch, log = console }) {
       if (busy.has(up.id)) continue;
       images.removeUpload(up.id);
       db.prepare('DELETE FROM uploads WHERE id = ?').run(up.id);
+    }
+    const retentionDays = settings.get('logRetentionDays');
+    if (retentionDays > 0) {
+      const { deletedAttempts, deletedGatewayLogs } = purgeOldLogs(retentionDays);
+      if (deletedAttempts || deletedGatewayLogs) {
+        log.info?.(`清理超过 ${retentionDays} 天的日志：attempts ${deletedAttempts} 条，gateway_logs ${deletedGatewayLogs} 条`);
+      }
     }
   }
   let cleanupTimer = null;

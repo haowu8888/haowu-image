@@ -6,11 +6,19 @@ const PROTOCOL_LABEL = {
   images: '标准 /images',
   chat: 'Chat / CLIProxyAPI'
 };
+const RANGE_OPTIONS = [
+  ['all', '全部'],
+  ['30d', '近 30 天'],
+  ['7d', '近 7 天'],
+  ['24h', '近 24 小时']
+];
 const TEST_SIZES = ['1024x1024', '1536x2048', '2048x1536', '1152x2048', '2048x1152', '2048x2048'];
 const DEFAULT_TEST_PROMPT = '一只坐在阳光窗台上的橘猫，温暖简约插画风格';
 const MAX_VISIBLE_MODELS = 120;
 
 const formatBytes = (n) => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(2)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
+const formatSec = (ms) => (ms ? `${(ms / 1000).toFixed(1)}s` : '—');
+const formatRemain = (sec) => (sec >= 60 ? `${Math.floor(sec / 60)}分${sec % 60 ? `${sec % 60}秒` : ''}` : `${sec}秒`);
 const parseModelList = (raw) => [...new Set(String(raw || '').split(',').map((s) => s.trim()).filter(Boolean))];
 
 function matchesKeywords(text, query) {
@@ -20,15 +28,36 @@ function matchesKeywords(text, query) {
   return tokens.every((t) => hay.includes(t));
 }
 
+function formatTestResult(r) {
+  if (!r.ok) return `<span class="pill bad">失败</span> <span class="muted">${esc(r.error)}</span>`;
+  const cpaHint = r.detected
+    ? `<span class="pill warn">检测到 ${esc(r.detected)}${r.protocol === 'images' ? '（如有 Gemini 模型建议选自动适配）' : ''}</span> `
+    : '';
+  const totalHint = Number.isInteger(r.total) ? `共 ${r.total} 个模型，` : '';
+  return `<span class="pill ok">连通 ${r.ms}ms</span> ${cpaHint}${r.missing?.length ? `<span class="pill bad">接口里没有：${esc(r.missing.join(', '))}</span> ` : ''}<span class="muted">${totalHint}疑似生图模型：${esc((r.models || []).join(', ') || '（列表里没有）')}</span>`;
+}
+
 let listQuery = '';
+let statsRange = 'all';
 
 export async function providers() {
-  const { items } = await api('/api/admin/providers');
+  const { items, summary = { total: 0, ok: 0, failed: 0, avgMs: null } } = await api(`/api/admin/providers?range=${encodeURIComponent(statsRange)}`);
+  const rate = summary.total ? Math.round((summary.ok / summary.total) * 100) : null;
   view.innerHTML = `
     <h2>生图接口 <small>文生图和改图分别按列表逐张轮换。支持标准 OpenAI /images 与 CLIProxyAPI /chat/completions。</small></h2>
+    <div class="stats">
+      <div class="stat"><span>总调用数</span><b>${summary.total}</b></div>
+      <div class="stat"><span>成功数</span><b class="num-ok">${summary.ok}${rate === null ? '' : `<small>${rate}%</small>`}</b></div>
+      <div class="stat"><span>失败数</span><b class="${summary.failed ? 'num-bad' : ''}">${summary.failed}</b></div>
+      <div class="stat"><span>平均耗时</span><b>${formatSec(summary.avgMs)}</b></div>
+    </div>
     <div class="toolbar">
       <button class="btn primary" id="addProv">添加接口</button>
+      <button class="btn" id="testAllProv" ${items.length ? '' : 'disabled'}>全部测活</button>
       <input class="input" id="provSearch" value="${esc(listQuery)}" placeholder="按接口名 / 地址 / 模型查找…" aria-label="查找生图接口">
+      <div class="range-tabs" role="group" aria-label="统计时间范围">
+        ${RANGE_OPTIONS.map(([val, label]) => `<button type="button" class="btn sm ${statsRange === val ? 'on' : ''}" data-range="${val}">${label}</button>`).join('')}
+      </div>
       <span class="muted" id="provCount"></span>
     </div>
     <div class="prov" id="provList"></div>`;
@@ -55,22 +84,50 @@ export async function providers() {
       return;
     }
     const sortingDisabled = Boolean(q);
-    listEl.innerHTML = filtered.map((p, i) => `
+    listEl.innerHTML = filtered.map((p, i) => {
+      const coolingDetails = p.coolingDetails || [];
+      const modelStats = p.modelStats || [];
+      const st = p.stats || { total: 0, ok: 0, failed: 0, avgMs: null };
+      return `
       <div class="prov-row" data-id="${p.id}">
         <div class="order">
           <button data-up="${i}" ${sortingDisabled || i === 0 ? 'disabled' : ''} aria-label="上移" title="${sortingDisabled ? '清空搜索后可调整排序' : '上移'}">▲</button>
           <button data-down="${i}" ${sortingDisabled || i === filtered.length - 1 ? 'disabled' : ''} aria-label="下移" title="${sortingDisabled ? '清空搜索后可调整排序' : '下移'}">▼</button>
         </div>
-        <div>
+        <div class="prov-info">
           <div class="nm">${esc(p.name)} ${p.enabled ? '<span class="pill ok">启用</span>' : '<span class="pill">停用</span>'}
             <span class="pill">${esc(PROTOCOL_LABEL[p.protocol] || p.protocol)}</span>
             ${p.supportsEdit ? '<span class="pill">可改图</span>' : ''}
-            ${p.cooling.length ? `<span class="pill warn">冷却中：${esc(p.cooling.join(', '))}</span>` : ''}</div>
+            ${coolingDetails.map((c) => `<span class="pill ${c.level === 'fatal' ? 'bad' : 'warn'}" title="${esc(c.reason || c.label)}">冷却：${esc(c.model)} · ${esc(c.label)}（剩 ${formatRemain(c.remainingSec)}）</span>`).join('')}
+          </div>
           <div class="sub">${esc(p.baseUrl)} · 密钥 ${esc(p.apiKey)}</div>
           <div class="sub">模型：${esc(p.models.split(',').join('、'))}</div>
+          <div class="sub prov-stats">
+            <span>总调用 <b>${st.total}</b></span>
+            <span>成功 <b class="num-ok">${st.ok}</b></span>
+            <span>失败 <b class="${st.failed ? 'num-bad' : ''}">${st.failed}</b></span>
+            ${st.total ? `<span>成功率 <b>${Math.round((st.ok / st.total) * 100)}%</b></span>` : ''}
+            ${st.avgMs ? `<span>平均耗时 <b>${formatSec(st.avgMs)}</b></span>` : ''}
+          </div>
+          ${modelStats.length ? `<details class="prov-models-detail">
+            <summary>按模型细分统计（${modelStats.length}）</summary>
+            <div class="table-wrap"><table class="tbl compact">
+              <thead><tr><th>模型</th><th class="num">总数</th><th class="num">成功</th><th class="num">失败</th><th class="num">成功率</th><th class="num">均耗时</th><th>最近报错</th></tr></thead>
+              <tbody>${modelStats.map((m) => `<tr>
+                <td><code>${esc(m.model)}</code></td>
+                <td class="num">${m.total}</td>
+                <td class="num num-ok">${m.ok}</td>
+                <td class="num ${m.failed ? 'num-bad' : ''}">${m.failed}</td>
+                <td class="num"><span class="pill ${m.ok / m.total >= 0.8 ? 'ok' : m.ok / m.total >= 0.4 ? 'warn' : 'bad'}">${Math.round((m.ok / m.total) * 100)}%</span></td>
+                <td class="num">${formatSec(m.avgMs)}</td>
+                <td class="err-cell">${esc(m.lastError || '—')}</td>
+              </tr>`).join('')}</tbody>
+            </table></div>
+          </details>` : ''}
           <div class="test-out" id="test-${p.id}"></div>
         </div>
         <div class="toolbar">
+          ${coolingDetails.length ? `<button class="btn sm" data-reset-cool="${p.id}">解除冷却</button>` : ''}
           <button class="btn sm" data-models="${p.id}">查找模型</button>
           <button class="btn sm" data-test="${p.id}">测试连接</button>
           <button class="btn sm" data-test-gen="${p.id}">测试生图</button>
@@ -78,19 +135,59 @@ export async function providers() {
           <button class="btn sm" data-toggle="${p.id}">${p.enabled ? '停用' : '启用'}</button>
           <button class="btn sm danger" data-del="${p.id}">删除</button>
         </div>
-      </div>`).join('');
+      </div>`;
+    }).join('');
   }
 
   renderList();
   searchEl.addEventListener('input', renderList);
   $('#addProv').onclick = () => providerForm();
+  $('#testAllProv').onclick = () => testAllProviders(items).catch(toastError);
   view.onclick = (event) => handleProviderAction(event, items).catch(toastError);
+}
+
+async function testAllProviders(items) {
+  const btn = $('#testAllProv');
+  if (!btn || btn.disabled) return;
+  btn.disabled = true;
+  btn.textContent = '测活中…';
+  for (const p of items) {
+    const out = $(`#test-${p.id}`);
+    if (out) out.innerHTML = '<span class="muted">测试连接中…</span>';
+  }
+  try {
+    const { items: results } = await api('/api/admin/providers/test-all', { method: 'POST', body: {} });
+    let okCount = 0;
+    let failCount = 0;
+    for (const r of results) {
+      if (r.ok) okCount += 1;
+      else failCount += 1;
+      const out = $(`#test-${r.id}`);
+      if (out) out.innerHTML = formatTestResult(r);
+    }
+    toast(`全部测活完成：${okCount} 个正常，${failCount} 个异常`, failCount ? 'err' : 'ok');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '全部测活';
+  }
 }
 
 async function handleProviderAction(event, items) {
   const button = event.target.closest('button');
   if (!button) return;
   const d = button.dataset;
+  if (d.range) {
+    if (d.range !== statsRange) {
+      statsRange = d.range;
+      await providers();
+    }
+    return;
+  }
+  if (d.resetCool) {
+    await api(`/api/admin/providers/${d.resetCool}/reset-cooldown`, { method: 'POST' });
+    toast('已解除冷却', 'ok');
+    return providers();
+  }
   if (d.models) return modelLookupDialog(items.find((p) => p.id === Number(d.models)));
   if (d.test) return testProvider(d.test);
   if (d.testGen) return testGenerateDialog(items.find((p) => p.id === Number(d.testGen)));
@@ -115,13 +212,7 @@ async function testProvider(id) {
   const out = $(`#test-${id}`);
   out.innerHTML = '<span class="muted">测试连接中…</span>';
   const r = await api(`/api/admin/providers/${id}/test`, { method: 'POST' });
-  const cpaHint = r.detected
-    ? `<span class="pill warn">检测到 ${esc(r.detected)}${r.protocol === 'images' ? '（如有 Gemini 模型建议选自动适配）' : ''}</span> `
-    : '';
-  const totalHint = Number.isInteger(r.total) ? `共 ${r.total} 个模型，` : '';
-  out.innerHTML = r.ok
-    ? `<span class="pill ok">连通 ${r.ms}ms</span> ${cpaHint}${r.missing.length ? `<span class="pill bad">接口里没有：${esc(r.missing.join(', '))}</span> ` : ''}<span class="muted">${totalHint}疑似生图模型：${esc(r.models.join(', ') || '（列表里没有）')}</span>`
-    : `<span class="pill bad">失败</span> <span class="muted">${esc(r.error)}</span>`;
+  out.innerHTML = formatTestResult(r);
 }
 
 /** 可复用的上游模型查找与勾选面板（用于添加/编辑弹窗和独立查找弹窗） */
@@ -377,6 +468,7 @@ function testGenerateDialog(p) {
   const out = $('#tgOut', d);
   const runBtn = $('#tgRun', d);
   let timer = null;
+  let tested = false;
 
   form.addEventListener('submit', async (e) => {
     if (e.submitter?.value !== 'run') return;
@@ -395,6 +487,7 @@ function testGenerateDialog(p) {
         method: 'POST',
         body: { model: f.get('model'), size: f.get('size'), prompt: f.get('prompt') }
       });
+      tested = true;
       const rowOut = $(`#test-${p.id}`);
       if (r.ok) {
         const protoText = PROTOCOL_LABEL[r.protocol] || r.protocol;
@@ -421,6 +514,7 @@ function testGenerateDialog(p) {
   d.addEventListener('close', () => {
     clearInterval(timer);
     d.remove();
+    if (tested) providers().catch(toastError);
   });
   d.showModal();
 }

@@ -175,6 +175,28 @@ const MIGRATIONS = [
   CREATE INDEX gateway_logs_time ON gateway_logs(created_at DESC);
   CREATE INDEX gateway_logs_status ON gateway_logs(status, created_at DESC);
   CREATE INDEX attempts_generation ON attempts(generation_id);
+  `,
+  `
+  CREATE INDEX attempts_provider ON attempts(provider_id);
+  `,
+  `
+  -- 多网关 API Key 管理：按项目分配独立密钥、启停、限流与调用计数
+  CREATE TABLE gateway_keys (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    key_hash TEXT NOT NULL UNIQUE,
+    key_preview TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    rpm_limit INTEGER NOT NULL DEFAULT 0,
+    total_calls INTEGER NOT NULL DEFAULT 0,
+    ok_calls INTEGER NOT NULL DEFAULT 0,
+    failed_calls INTEGER NOT NULL DEFAULT 0,
+    last_used_at TEXT,
+    created_at TEXT NOT NULL
+  );
+
+  ALTER TABLE gateway_logs ADD COLUMN key_id INTEGER;
+  ALTER TABLE gateway_logs ADD COLUMN key_name TEXT NOT NULL DEFAULT '';
   `
 ];
 

@@ -249,6 +249,20 @@ describe('全部接口失败', () => {
     assert.equal(second.refunded, true);
     assert.equal(g.refunded, true);
     assert.equal(t.db.prepare("SELECT balance FROM users WHERE email = 'd@x.test'").get().balance, 50);
+
+    // 我的作品支持搜索筛选与一键清理失败记录
+    const beforeMine = (await c.get('/api/generations')).data;
+    assert.equal(beforeMine.counts.failed, 2);
+    const searched = (await c.get('/api/generations?q=不存在的词')).data;
+    assert.equal(searched.items.length, 0);
+    assert.equal(searched.counts.failed, 2);
+
+    const cleared = await c.req('DELETE', '/api/generations/failed');
+    assert.equal(cleared.status, 200);
+    assert.equal(cleared.data.removed, 2);
+    const afterMine = (await c.get('/api/generations')).data;
+    assert.equal(afterMine.items.length, 0);
+    assert.equal(afterMine.counts.failed, 0);
   });
 });
 

@@ -92,19 +92,61 @@ export function createGallery(db) {
         return { liked: !had, likes: db.prepare('SELECT likes FROM generations WHERE id = ?').get(id).likes };
       });
     },
-    /** 我的作品（创作台历史），按创建时间倒序；cursor 是偏移 */
-    mine(user, { cursor = 0, limit = 40 }) {
+    /** 我的作品（创作台历史），按创建时间倒序；支持关键词/风格/模式/仅公开筛选 */
+    mine(user, { cursor = 0, limit = 40, q = '', styleId = '', mode = '', onlyPublic = false } = {}) {
       const n = Math.min(Math.max(Number(limit) || 40, 1), 100);
       const offset = Math.max(0, Number(cursor) || 0);
+      const where = ['user_id = ?', 'deleted_at IS NULL', "error != '扣费中'"];
+      const args = [user.id];
+      const keyword = String(q || '').trim();
+      if (keyword) {
+        where.push('prompt LIKE ?');
+        args.push(`%${keyword}%`);
+      }
+      const style = String(styleId || '').trim();
+      if (style) {
+        where.push('style_id = ?');
+        args.push(style);
+      }
+      if (mode === 'text' || mode === 'edit') {
+        where.push('mode = ?');
+        args.push(mode);
+      }
+      if (onlyPublic) {
+        where.push("status = 'done' AND is_public = 1");
+      }
       const rows = db.prepare(`
-        SELECT * FROM generations WHERE user_id = ? AND deleted_at IS NULL AND error != '扣费中'
+        SELECT * FROM generations WHERE ${where.join(' AND ')}
         ORDER BY created_at DESC, id LIMIT ? OFFSET ?
-      `).all(user.id, n + 1, offset);
+      `).all(...args, n + 1, offset);
+      const counts = db.prepare(`
+        SELECT
+          COALESCE(SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END), 0) AS done,
+          COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed,
+          COALESCE(SUM(CASE WHEN status = 'done' AND is_public = 1 THEN 1 ELSE 0 END), 0) AS publicCount,
+          COALESCE(SUM(CASE WHEN status IN ('queued', 'running') THEN 1 ELSE 0 END), 0) AS active
+        FROM generations
+        WHERE user_id = ? AND deleted_at IS NULL AND error != '扣费中'
+      `).get(user.id);
       const names = styleNames();
       return {
         items: rows.slice(0, n).map((g) => viewGeneration(g, { mine: true, styleName: names[g.style_id] })),
-        next: rows.length > n ? offset + n : null
+        next: rows.length > n ? offset + n : null,
+        counts: {
+          done: counts?.done || 0,
+          failed: counts?.failed || 0,
+          public: counts?.publicCount || 0,
+          active: counts?.active || 0
+        }
       };
+    },
+    /** 软删除本人全部失败记录（待补退任务仍会被后台补退检查覆盖） */
+    clearFailed(user) {
+      const removed = db.prepare(`
+        UPDATE generations SET deleted_at = ?, is_public = 0
+        WHERE user_id = ? AND status = 'failed' AND deleted_at IS NULL AND error != '扣费中'
+      `).run(now(), user.id).changes;
+      return { removed };
     }
   };
 }

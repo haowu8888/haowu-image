@@ -268,3 +268,91 @@ test('lookupModels() 支持未保存的临时地址/密钥和已保存接口复�
   await assert.rejects(() => providers.lookupModels({ baseUrl: 'not-a-url', apiKey: 'k' }), { status: 400 });
   await assert.rejects(() => providers.lookupModels({ id: 9999 }), { status: 404 });
 });
+
+test('forAdmin() 返回各接口累计调用统计，callSummary() 汇总全量总数/成功数/失败数', (t) => {
+  const { db, providers, ids } = setup(t, [
+    { name: 'p1', models: 'm1' },
+    { name: 'p2', models: 'm2' }
+  ]);
+  const [p1, p2] = ids;
+
+  // 初始均为 0
+  assert.deepEqual(providers.callSummary(), { total: 0, ok: 0, failed: 0, avgMs: null });
+  assert.deepEqual(providers.forAdmin().map((p) => p.stats), [
+    { total: 0, ok: 0, failed: 0, avgMs: null },
+    { total: 0, ok: 0, failed: 0, avgMs: null }
+  ]);
+
+  // 写入不同来源（studio、gateway、test）及已删除接口的历史调用记录
+  const insert = db.prepare(`
+    INSERT INTO attempts (generation_id, provider_id, provider, model, ok, ms, error, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const recent = new Date().toISOString();
+  const old = new Date(Date.now() - 40 * 86400_000).toISOString();
+  insert.run('gen1', p1, 'example.test', 'm1', 1, 100, '', recent);
+  insert.run('gw:1', p1, 'example.test', 'm1', 1, 120, '', recent);
+  insert.run('test:1', p1, 'example.test', 'm1', 0, 80, 'timeout', old);
+  insert.run('gw:2', p2, 'example.test', 'm2', 0, 90, 'quota', recent);
+  insert.run('gw:old', 9999, 'deleted.test', 'old', 1, 110, '', old);
+
+  assert.deepEqual(providers.callSummary(), { total: 5, ok: 3, failed: 2, avgMs: 110 });
+  assert.deepEqual(providers.callSummary({ range: '24h' }), { total: 3, ok: 2, failed: 1, avgMs: 110 });
+  const list = providers.forAdmin();
+  const p1View = list.find((p) => p.id === p1);
+  assert.deepEqual(p1View.stats, { total: 3, ok: 2, failed: 1, avgMs: 110 });
+  assert.equal(p1View.modelStats.length, 1);
+  assert.equal(p1View.modelStats[0].model, 'm1');
+  assert.equal(p1View.modelStats[0].failed, 1);
+  assert.equal(p1View.modelStats[0].lastError, 'timeout');
+  assert.deepEqual(list.find((p) => p.id === p2).stats, { total: 1, ok: 0, failed: 1, avgMs: null });
+});
+
+test('按错误类型分级冷却（鉴权/欠费、限流、临时异常），支持手动解除冷却与批量测活', async (t) => {
+  const fetchImpl = async (url) => {
+    const u = String(url);
+    if (u.startsWith('https://ok.test')) return Response.json({ data: [{ id: 'm-ok' }] });
+    return new Response('unauthorized', { status: 401 });
+  };
+  const { providers, ids, next } = setup(t, [
+    { name: 'ok-node', baseUrl: 'https://ok.test/v1', models: 'm-ok' },
+    { name: 'bad-node', baseUrl: 'https://bad.test/v1', models: 'm-bad,m-rate' }
+  ], { fetchImpl });
+
+  const candidates = next();
+  const cOk = candidates.find((c) => c.model === 'm-ok');
+  const cBad = candidates.find((c) => c.model === 'm-bad');
+  const cRate = candidates.find((c) => c.model === 'm-rate');
+
+  const fatalErr = Object.assign(new Error('HTTP 401: invalid api key'), { status: 401 });
+  const rateErr = Object.assign(new Error('HTTP 429: rate limit exceeded'), { status: 429 });
+  const tempErr = Object.assign(new Error('HTTP 500: internal error'), { status: 500 });
+
+  providers.markFailed(cBad, fatalErr);
+  providers.markFailed(cRate, rateErr);
+  providers.markFailed(cOk, tempErr);
+
+  const adminList = providers.forAdmin();
+  const okCool = adminList.find((p) => p.id === ids[0]).coolingDetails[0];
+  const badCools = adminList.find((p) => p.id === ids[1]).coolingDetails;
+  const fatalCool = badCools.find((c) => c.model === 'm-bad');
+  const rateCool = badCools.find((c) => c.model === 'm-rate');
+
+  assert.equal(okCool.level, 'transient');
+  assert.ok(okCool.remainingSec <= 60);
+  assert.equal(rateCool.level, 'rate_limit');
+  assert.ok(rateCool.remainingSec > 60 && rateCool.remainingSec <= 120);
+  assert.equal(fatalCool.level, 'fatal');
+  assert.ok(fatalCool.remainingSec > 600);
+
+  // 解除单个接口冷却
+  providers.clearCooldown(ids[1], null);
+  assert.equal(providers.forAdmin().find((p) => p.id === ids[1]).coolingDetails.length, 0);
+  assert.equal(providers.forAdmin().find((p) => p.id === ids[0]).coolingDetails.length, 1);
+
+  // 批量测活
+  const tested = await providers.testAll();
+  assert.equal(tested.length, 2);
+  assert.equal(tested[0].ok, true);
+  assert.equal(tested[1].ok, false);
+});

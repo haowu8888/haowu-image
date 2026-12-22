@@ -278,4 +278,96 @@ test('网关成功与失败调用均写入 gateway_logs，后台可查网关请�
   assert.equal(ov.gatewayFailed24h, 1);
   const failStat = ov.providerStats.find((s) => s.provider === 'fail.test');
   assert.match(failStat.lastError, /quota exceeded/);
+
+  // 生图接口列表包含总调用统计及单接口统计（总数/成功数/失败数）
+  const provRes = await (await fetch(`${app.base}/api/admin/providers`, { headers: { cookie } })).json();
+  assert.equal(provRes.summary.total, 3);
+  assert.equal(provRes.summary.ok, 2);
+  assert.equal(provRes.summary.failed, 1);
+  const failItem = provRes.items.find((p) => p.id === failId);
+  const cpaItem = provRes.items.find((p) => p.id === cpaId);
+  assert.equal(failItem.stats.total, 1);
+  assert.equal(failItem.stats.failed, 1);
+  assert.equal(cpaItem.stats.total, 2);
+  assert.equal(cpaItem.stats.ok, 2);
+  assert.equal(cpaItem.modelStats[0].model, 'gemini-3-pro-image');
+});
+
+test('网关多密钥管理（独立计数/限流/启停）、批量测活与日志定期清理', async (t) => {
+  const fetchImpl = async (url) => {
+    const u = String(url);
+    if (u.endsWith('/models')) return Response.json({ data: [{ id: 'm1' }] });
+    return Response.json({ data: [{ b64_json: PORTRAIT_PNG.toString('base64') }] });
+  };
+  const app = await startGatewayApp({}, fetchImpl);
+  t.after(() => app.close());
+  addProvider(app.db, 'https://good.test/v1', 'm1');
+
+  const login = await fetch(`${app.base}/auth/dev`, {
+    method: 'POST',
+    headers: { origin: app.base, 'content-type': 'application/json' },
+    body: JSON.stringify({ email: 'admin@x.test' })
+  });
+  const cookie = login.headers.getSetCookie().find((c) => c.startsWith('xy_session=')).split(';')[0];
+
+  // 创建独立项目密钥（限流 2 次/分钟）
+  const createRes = await fetch(`${app.base}/api/admin/gateway-keys`, {
+    method: 'POST',
+    headers: { origin: app.base, cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ name: 'article-pipeline', rpmLimit: 2 })
+  });
+  assert.equal(createRes.status, 201);
+  const created = await createRes.json();
+  assert.ok(created.apiKey.startsWith('xy-gw-'));
+
+  // 使用该项目密钥连续调 2 次成功，第 3 次触发 429 限流
+  const callGw = () => fetch(`${app.base}/v1/images/generations`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${created.apiKey}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'auto', prompt: '极光', size: '1024x1024' })
+  });
+  assert.equal((await callGw()).status, 200);
+  assert.equal((await callGw()).status, 200);
+  assert.equal((await callGw()).status, 429);
+
+  // 检查密钥计数与日志中的 keyName
+  const keys = await (await fetch(`${app.base}/api/admin/gateway-keys`, { headers: { cookie } })).json();
+  assert.equal(keys.items.length, 1);
+  assert.equal(keys.items[0].totalCalls, 2);
+  assert.equal(keys.items[0].okCalls, 2);
+  const logs = await (await fetch(`${app.base}/api/admin/gateway-logs?q=article-pipeline`, { headers: { cookie } })).json();
+  assert.equal(logs.items.length, 2);
+  assert.equal(logs.items[0].keyName, 'article-pipeline');
+
+  // 停用密钥后被 401 拒绝
+  await fetch(`${app.base}/api/admin/gateway-keys/${created.id}`, {
+    method: 'PATCH',
+    headers: { origin: app.base, cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ enabled: false, rpmLimit: 0 })
+  });
+  assert.equal((await callGw()).status, 401);
+
+  // 批量测活接口
+  const testAll = await (await fetch(`${app.base}/api/admin/providers/test-all`, {
+    method: 'POST',
+    headers: { origin: app.base, cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({})
+  })).json();
+  assert.equal(testAll.items.length, 1);
+  assert.equal(testAll.items[0].ok, true);
+
+  // 写入一条 100 天前的历史日志，验证手动清理只删过期记录
+  const oldDate = new Date(Date.now() - 100 * 86400_000).toISOString();
+  app.db.prepare(`INSERT INTO attempts (generation_id, provider_id, provider, model, ok, ms, created_at) VALUES ('old1', 1, 'good.test', 'm1', 1, 50, ?)`).run(oldDate);
+  app.db.prepare(`INSERT INTO gateway_logs (id, mode, prompt, size, status, created_at) VALUES ('oldgw', 'text', 'old', '1024x1024', 'done', ?)`).run(oldDate);
+
+  const clean = await (await fetch(`${app.base}/api/admin/logs/cleanup`, {
+    method: 'POST',
+    headers: { origin: app.base, cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ days: 30 })
+  })).json();
+  assert.equal(clean.deletedAttempts, 1);
+  assert.equal(clean.deletedGatewayLogs, 1);
+  // 近期日志完好保留
+  assert.equal(app.db.prepare('SELECT COUNT(*) AS n FROM gateway_logs').get().n, 2);
 });

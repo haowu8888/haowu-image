@@ -179,7 +179,7 @@ export function createJobs({ db, settings, providers, images, wallet, styles, lo
       } catch (err) {
         const reason = err.name === 'TimeoutError' ? '接口超时' : err.message;
         errors.push(reason);
-        providers.markFailed(c);
+        providers.markFailed(c, err);
         db.prepare('INSERT INTO attempts (generation_id, provider_id, provider, model, ok, ms, error, created_at) VALUES (?, ?, ?, ?, 0, ?, ?, ?)')
           .run(job.id, c.provider.id, host, c.model, Date.now() - t, reason.slice(0, 500), now());
         log.warn?.(`任务 ${job.id} ${host} ${c.model} 失败：${reason.slice(0, 200)}`);
