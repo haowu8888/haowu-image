@@ -144,18 +144,9 @@ export function createGateway({ db, config, settings, providers, images, log = c
     };
   }
 
-  function pickCandidates({ needEdit, model }) {
-    const ordered = providers.nextCandidates({ needEdit });
-    const wanted = String(model || '').trim();
-    if (!wanted || wanted.toLowerCase() === 'auto') return ordered;
-    const matched = ordered.filter((c) => c.model === wanted);
-    const rest = ordered.filter((c) => c.model !== wanted);
-    return [...matched, ...rest];
-  }
-
   async function generateOne({ reqId, prompt, model, size, refs, minSide, expectPortrait }) {
     const limits = settings.get('limits');
-    const candidates = pickCandidates({ needEdit: refs.length > 0, model }).slice(0, limits.maxAttempts);
+    const candidates = providers.nextCandidates({ needEdit: refs.length > 0, model }).slice(0, limits.maxAttempts);
     if (!candidates.length) {
       throw unavailable(refs.length ? '没有可用的改图接口' : '没有可用的生图接口', 'NO_PROVIDER');
     }

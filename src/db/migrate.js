@@ -197,6 +197,10 @@ const MIGRATIONS = [
 
   ALTER TABLE gateway_logs ADD COLUMN key_id INTEGER;
   ALTER TABLE gateway_logs ADD COLUMN key_name TEXT NOT NULL DEFAULT '';
+  `,
+  `
+  ALTER TABLE providers ADD COLUMN weight INTEGER NOT NULL DEFAULT 1
+    CHECK (typeof(weight) = 'integer' AND weight > 0);
   `
 ];
 

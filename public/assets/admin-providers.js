@@ -1,4 +1,6 @@
-import { $, api, confirmDialog, copyText, esc, toast, toastError } from './ui.js';
+import { $, api, confirmDialog, esc, toast, toastError } from './ui.js';
+import { matchesKeywords, modelLookupDialog } from './admin-provider-models.js';
+import { providerForm } from './admin-provider-form.js';
 
 const view = $('#view');
 const PROTOCOL_LABEL = {
@@ -14,19 +16,10 @@ const RANGE_OPTIONS = [
 ];
 const TEST_SIZES = ['1024x1024', '1536x2048', '2048x1536', '1152x2048', '2048x1152', '2048x2048'];
 const DEFAULT_TEST_PROMPT = '一只坐在阳光窗台上的橘猫，温暖简约插画风格';
-const MAX_VISIBLE_MODELS = 120;
 
 const formatBytes = (n) => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(2)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
 const formatSec = (ms) => (ms ? `${(ms / 1000).toFixed(1)}s` : '—');
 const formatRemain = (sec) => (sec >= 60 ? `${Math.floor(sec / 60)}分${sec % 60 ? `${sec % 60}秒` : ''}` : `${sec}秒`);
-const parseModelList = (raw) => [...new Set(String(raw || '').split(',').map((s) => s.trim()).filter(Boolean))];
-
-function matchesKeywords(text, query) {
-  const tokens = String(query || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
-  if (!tokens.length) return true;
-  const hay = String(text || '').toLowerCase();
-  return tokens.every((t) => hay.includes(t));
-}
 
 function formatTestResult(r) {
   if (!r.ok) return `<span class="pill bad">失败</span> <span class="muted">${esc(r.error)}</span>`;
@@ -44,7 +37,7 @@ export async function providers() {
   const { items, summary = { total: 0, ok: 0, failed: 0, avgMs: null } } = await api(`/api/admin/providers?range=${encodeURIComponent(statsRange)}`);
   const rate = summary.total ? Math.round((summary.ok / summary.total) * 100) : null;
   view.innerHTML = `
-    <h2>生图接口 <small>文生图和改图分别按列表逐张轮换。支持标准 OpenAI /images 与 CLIProxyAPI /chat/completions。</small></h2>
+    <h2>生图接口 <small>文生图和改图分别按权重轮询，权重相同时按列表顺序轮换。支持标准 OpenAI /images 与 CLIProxyAPI /chat/completions。</small></h2>
     <div class="stats">
       <div class="stat"><span>总调用数</span><b>${summary.total}</b></div>
       <div class="stat"><span>成功数</span><b class="num-ok">${summary.ok}${rate === null ? '' : `<small>${rate}%</small>`}</b></div>
@@ -97,6 +90,7 @@ export async function providers() {
         <div class="prov-info">
           <div class="nm">${esc(p.name)} ${p.enabled ? '<span class="pill ok">启用</span>' : '<span class="pill">停用</span>'}
             <span class="pill">${esc(PROTOCOL_LABEL[p.protocol] || p.protocol)}</span>
+            <span class="pill">权重 ${p.weight}</span>
             ${p.supportsEdit ? '<span class="pill">可改图</span>' : ''}
             ${coolingDetails.map((c) => `<span class="pill ${c.level === 'fatal' ? 'bad' : 'warn'}" title="${esc(c.reason || c.label)}">冷却：${esc(c.model)} · ${esc(c.label)}（剩 ${formatRemain(c.remainingSec)}）</span>`).join('')}
           </div>
@@ -141,7 +135,7 @@ export async function providers() {
 
   renderList();
   searchEl.addEventListener('input', renderList);
-  $('#addProv').onclick = () => providerForm();
+  $('#addProv').onclick = () => providerForm(providers);
   $('#testAllProv').onclick = () => testAllProviders(items).catch(toastError);
   view.onclick = (event) => handleProviderAction(event, items).catch(toastError);
 }
@@ -188,10 +182,10 @@ async function handleProviderAction(event, items) {
     toast('已解除冷却', 'ok');
     return providers();
   }
-  if (d.models) return modelLookupDialog(items.find((p) => p.id === Number(d.models)));
+  if (d.models) return modelLookupDialog(items.find((p) => p.id === Number(d.models)), providers);
   if (d.test) return testProvider(d.test);
   if (d.testGen) return testGenerateDialog(items.find((p) => p.id === Number(d.testGen)));
-  if (d.edit) return providerForm(items.find((p) => p.id === Number(d.edit)));
+  if (d.edit) return providerForm(providers, items.find((p) => p.id === Number(d.edit)));
   if (d.toggle) {
     const p = items.find((item) => item.id === Number(d.toggle));
     await api(`/api/admin/providers/${p.id}`, { method: 'PUT', body: { enabled: !p.enabled } });
@@ -213,239 +207,6 @@ async function testProvider(id) {
   out.innerHTML = '<span class="muted">测试连接中…</span>';
   const r = await api(`/api/admin/providers/${id}/test`, { method: 'POST' });
   out.innerHTML = formatTestResult(r);
-}
-
-/** 可复用的上游模型查找与勾选面板（用于添加/编辑弹窗和独立查找弹窗） */
-function createModelPicker({ container, modelsInput, getLookupPayload }) {
-  const state = {
-    loading: false,
-    loaded: false,
-    ms: 0,
-    detected: null,
-    error: '',
-    allModels: [],
-    imageSet: new Set(),
-    tab: 'image',
-    query: '',
-    showAll: false
-  };
-
-  function selectedList() {
-    return parseModelList(modelsInput.value);
-  }
-
-  function toggleModel(id) {
-    const cur = selectedList();
-    const idx = cur.indexOf(id);
-    if (idx >= 0) cur.splice(idx, 1);
-    else cur.push(id);
-    modelsInput.value = cur.join(',');
-    modelsInput.dispatchEvent(new Event('input', { bubbles: true }));
-  }
-
-  function renderResults() {
-    const body = $('[data-mp-body]', container);
-    if (!body) return;
-    const selected = selectedList();
-    const selectedSet = new Set(selected);
-    const imageList = state.allModels.filter((m) => state.imageSet.has(m));
-    const source = state.tab === 'image'
-      ? imageList
-      : state.tab === 'selected'
-        ? selected
-        : state.allModels;
-    const matched = source.filter((m) => matchesKeywords(m, state.query));
-    const otherAllMatches = state.tab === 'image' && state.query.trim()
-      ? state.allModels.filter((m) => matchesKeywords(m, state.query)).length
-      : 0;
-    const limit = state.showAll ? matched.length : MAX_VISIBLE_MODELS;
-    const visible = matched.slice(0, limit);
-
-    body.innerHTML = `
-      <div class="mp-tabs">
-        <button type="button" class="btn sm ${state.tab === 'image' ? 'on' : ''}" data-mp-tab="image">疑似生图 (${imageList.length})</button>
-        <button type="button" class="btn sm ${state.tab === 'all' ? 'on' : ''}" data-mp-tab="all">全部 (${state.allModels.length})</button>
-        <button type="button" class="btn sm ${state.tab === 'selected' ? 'on' : ''}" data-mp-tab="selected">已选 (${selected.length})</button>
-      </div>
-      <div class="mp-list">
-        ${visible.length
-          ? visible.map((m) => {
-            const on = selectedSet.has(m);
-            const isImg = state.imageSet.has(m);
-            return `<button type="button" class="mp-item ${on ? 'on' : ''}" data-mp-model="${esc(m)}" title="点击${on ? '取消选择' : '加入模型列表'}">
-              <span class="mp-check">${on ? '✓' : '+'}</span>
-              <span class="mp-id">${esc(m)}</span>
-              ${state.tab !== 'image' && isImg ? '<span class="pill">生图</span>' : ''}
-            </button>`;
-          }).join('')
-          : `<div class="mp-empty muted">${
-            otherAllMatches > 0
-              ? `「疑似生图」里没找到，但「全部」中有 ${otherAllMatches} 个匹配 <button type="button" class="btn sm" data-mp-tab="all">切到全部查看</button>`
-              : (state.allModels.length ? '没有匹配的模型，换个关键词试试' : '上游 /models 返回了空列表')
-          }</div>`}
-      </div>
-      ${matched.length > visible.length
-        ? `<div class="mp-more"><span class="muted">已显示前 ${visible.length} / ${matched.length} 个，建议输入关键词筛选</span><button type="button" class="btn sm ghost" data-mp-more>显示全部</button></div>`
-        : ''}`;
-  }
-
-  function render() {
-    if (!state.loading && !state.loaded && !state.error) {
-      container.innerHTML = '';
-      container.hidden = true;
-      return;
-    }
-    container.hidden = false;
-    if (state.loading) {
-      container.innerHTML = '<div class="model-picker"><div class="muted">正在从上游 /models 获取模型列表…</div></div>';
-      return;
-    }
-    if (state.error) {
-      container.innerHTML = `<div class="model-picker">
-        <div class="mp-head"><span class="pill bad">获取失败</span><span class="muted">${esc(state.error)}</span></div>
-      </div>`;
-      return;
-    }
-
-    const imageCount = state.allModels.filter((m) => state.imageSet.has(m)).length;
-    container.innerHTML = `<div class="model-picker">
-      <div class="mp-head">
-        <span class="pill ok">连通 ${state.ms}ms</span>
-        ${state.detected ? `<span class="pill warn">检测到 ${esc(state.detected)}</span>` : ''}
-        <span class="muted">共 ${state.allModels.length} 个模型，疑似生图 ${imageCount} 个</span>
-      </div>
-      <div class="mp-bar">
-        <input class="input" type="search" data-mp-search value="${esc(state.query)}" placeholder="搜索模型 ID（空格支持多关键词，如 gemini flash）">
-      </div>
-      <div class="mp-body" data-mp-body></div>
-    </div>`;
-
-    const search = $('[data-mp-search]', container);
-    if (search) {
-      search.addEventListener('input', () => {
-        state.query = search.value;
-        state.showAll = false;
-        renderResults();
-      });
-    }
-    renderResults();
-  }
-
-  container.addEventListener('click', (e) => {
-    const tabBtn = e.target.closest('[data-mp-tab]');
-    if (tabBtn) {
-      state.tab = tabBtn.dataset.mpTab;
-      state.showAll = false;
-      renderResults();
-      return;
-    }
-    const moreBtn = e.target.closest('[data-mp-more]');
-    if (moreBtn) {
-      state.showAll = true;
-      renderResults();
-      return;
-    }
-    const itemBtn = e.target.closest('[data-mp-model]');
-    if (itemBtn) {
-      toggleModel(itemBtn.dataset.mpModel);
-    }
-  });
-
-  modelsInput.addEventListener('input', () => {
-    if (state.loaded) renderResults();
-  });
-
-  async function fetchModels() {
-    if (state.loading) return;
-    const payload = getLookupPayload();
-    if (!payload.baseUrl && !payload.id) return toast('请先填写接口地址', 'err');
-    if (!payload.apiKey && !payload.id) return toast('请先填写密钥', 'err');
-    state.loading = true;
-    state.error = '';
-    render();
-    try {
-      const r = await api('/api/admin/providers/models', { method: 'POST', body: payload });
-      state.loading = false;
-      if (!r.ok) {
-        state.loaded = false;
-        state.error = r.error || '获取模型失败';
-        render();
-        return;
-      }
-      state.loaded = true;
-      state.ms = r.ms;
-      state.detected = r.detected;
-      state.allModels = r.models || [];
-      state.imageSet = new Set(r.imageModels || []);
-      state.tab = state.imageSet.size > 0 ? 'image' : 'all';
-      state.showAll = false;
-      render();
-      $('[data-mp-search]', container)?.focus();
-    } catch (err) {
-      state.loading = false;
-      state.loaded = false;
-      state.error = err.message || String(err);
-      render();
-    }
-  }
-
-  return { fetchModels, render };
-}
-
-function modelLookupDialog(p) {
-  if (!p) return;
-  const d = document.createElement('dialog');
-  d.innerHTML = `<form method="dialog" class="modal" style="width:min(680px,95vw)">
-    <div class="panel-head" style="margin:0">
-      <h3>查找模型 · ${esc(p.name)}</h3>
-      <button type="button" class="btn sm ghost" id="mlReload">重新拉取</button>
-    </div>
-    <div class="sub" style="font-size:12px;color:var(--faint);word-break:break-all">${esc(p.baseUrl)}</div>
-    <div id="mlPicker"></div>
-    <label class="field">
-      <span class="field-row"><span>已选模型（逗号分隔，点击上方列表勾选或手动编辑）</span><button type="button" class="btn sm ghost" id="mlCopy">复制</button></span>
-      <input class="input" name="models" value="${esc(p.models)}" placeholder="gemini-3-pro-image-preview,gpt-image-1" required>
-    </label>
-    <div class="acts">
-      <button class="btn ghost" value="close" formnovalidate>关闭</button>
-      <button class="btn primary" id="mlSave" value="save">保存模型</button>
-    </div>
-  </form>`;
-  document.body.append(d);
-
-  const form = $('form', d);
-  const modelsInput = $('input[name="models"]', d);
-  const saveBtn = $('#mlSave', d);
-  const picker = createModelPicker({
-    container: $('#mlPicker', d),
-    modelsInput,
-    getLookupPayload: () => ({ id: p.id })
-  });
-
-  $('#mlReload', d).onclick = () => picker.fetchModels();
-  $('#mlCopy', d).onclick = () => copyText(modelsInput.value.trim());
-
-  form.addEventListener('submit', async (e) => {
-    if (e.submitter?.value !== 'save') return;
-    e.preventDefault();
-    const models = parseModelList(modelsInput.value).join(',');
-    if (!models) return toast('至少选择一个模型', 'err');
-    saveBtn.disabled = true;
-    saveBtn.textContent = '保存中…';
-    try {
-      await api(`/api/admin/providers/${p.id}`, { method: 'PUT', body: { models } });
-      d.close();
-      toast('模型已保存', 'ok');
-      await providers();
-    } catch (err) {
-      toastError(err);
-      saveBtn.disabled = false;
-      saveBtn.textContent = '保存模型';
-    }
-  });
-  d.addEventListener('close', () => d.remove());
-  d.showModal();
-  picker.fetchModels();
 }
 
 function testGenerateDialog(p) {
@@ -516,77 +277,5 @@ function testGenerateDialog(p) {
     d.remove();
     if (tested) providers().catch(toastError);
   });
-  d.showModal();
-}
-
-function providerForm(p) {
-  const proto = p?.protocol || 'auto';
-  const d = document.createElement('dialog');
-  d.innerHTML = `<form method="dialog" class="modal" style="width:min(620px,95vw)">
-    <h3>${p ? '编辑接口' : '添加接口'}</h3>
-    <label class="field"><span>名称</span><input class="input" name="name" value="${esc(p?.name || '')}" required maxlength="40"></label>
-    <label class="field"><span>接口地址（一般以 /v1 结尾）</span><input class="input" name="baseUrl" value="${esc(p?.baseUrl || '')}" placeholder="https://example.com/v1" required></label>
-    <label class="field"><span>密钥${p ? `（当前 ${esc(p.apiKey)}，留空不改）` : ''}</span><input class="input" name="apiKey" type="password" autocomplete="off" ${p ? '' : 'required'}></label>
-    <div class="field">
-      <span class="field-row">
-        <span>模型（多个用逗号分隔，轮流作为首选）</span>
-        <button type="button" class="btn sm" id="fetchModelsBtn">查找上游模型</button>
-      </span>
-      <input class="input" name="models" value="${esc(p?.models || '')}" placeholder="gemini-3-pro-image-preview,gpt-image-1" required>
-      <div id="formModelPicker" hidden></div>
-    </div>
-    <label class="field"><span>接口协议</span>
-      <select class="input" name="protocol">
-        <option value="auto" ${proto === 'auto' ? 'selected' : ''}>自动适配（推荐：按模型自动选 /images 或 /chat/completions）</option>
-        <option value="chat" ${proto === 'chat' ? 'selected' : ''}>Chat 生图（仅 /chat/completions，适合 Gemini 类生图模型）</option>
-        <option value="images" ${proto === 'images' ? 'selected' : ''}>标准 OpenAI（仅 /images/generations 与 /images/edits）</option>
-      </select>
-    </label>
-    <label class="switch"><span>支持改图（带参考图生图）</span><input type="checkbox" name="supportsEdit" ${p?.supportsEdit !== false ? 'checked' : ''}></label>
-    <div class="acts"><button class="btn ghost" value="no" formnovalidate>取消</button><button class="btn primary" id="provSave" value="yes">保存</button></div>
-  </form>`;
-  document.body.append(d);
-  const form = $('form', d);
-  const saveBtn = $('#provSave', d);
-  const modelsInput = $('input[name="models"]', d);
-  const picker = createModelPicker({
-    container: $('#formModelPicker', d),
-    modelsInput,
-    getLookupPayload: () => ({
-      id: p?.id,
-      baseUrl: $('input[name="baseUrl"]', d).value.trim(),
-      apiKey: $('input[name="apiKey"]', d).value.trim()
-    })
-  });
-  $('#fetchModelsBtn', d).onclick = () => picker.fetchModels();
-
-  let saving = false;
-  form.addEventListener('submit', async (e) => {
-    if (e.submitter?.value !== 'yes') return;
-    e.preventDefault();
-    if (saving) return;
-    saving = true;
-    saveBtn.disabled = true;
-    saveBtn.textContent = '保存中…';
-    const f = new FormData(form);
-    const body = {
-      name: f.get('name'), baseUrl: f.get('baseUrl'), models: f.get('models'),
-      protocol: f.get('protocol'), supportsEdit: f.get('supportsEdit') === 'on'
-    };
-    if (f.get('apiKey')) body.apiKey = f.get('apiKey');
-    try {
-      if (p) await api(`/api/admin/providers/${p.id}`, { method: 'PUT', body });
-      else await api('/api/admin/providers', { method: 'POST', body });
-      d.close();
-      toast('已保存', 'ok');
-      await providers();
-    } catch (err) {
-      toastError(err);
-      saving = false;
-      saveBtn.disabled = false;
-      saveBtn.textContent = '保存';
-    }
-  });
-  d.addEventListener('close', () => d.remove());
   d.showModal();
 }
