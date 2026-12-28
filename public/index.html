@@ -13,6 +13,7 @@
   <link rel="modulepreload" href="/assets/studio-feed.js">
   <link rel="modulepreload" href="/assets/studio-refs.js">
   <link rel="modulepreload" href="/assets/studio-drafts.js">
+  <link rel="modulepreload" href="/assets/studio-prompts.js">
   <link rel="modulepreload" href="/assets/studio-welcome.js">
   <link rel="modulepreload" href="/assets/lightbox.js">
 </head>
@@ -27,6 +28,7 @@
             <textarea id="prompt" maxlength="4000" placeholder="写下你想要的画面，比如：雨夜的老上海弄堂，一只橘猫蹲在霓虹招牌下，电影感光影" aria-label="画面描述"></textarea>
             <div class="prompt-tools">
               <button class="chip-btn magic" id="enhance" type="button" hidden></button>
+              <button class="chip-btn" id="randomPrompt" type="button" title="随机填入一条画面描述"></button>
               <button class="chip-btn" id="clearPrompt" type="button">清空</button>
               <span class="count" id="count">0 / 4000</span>
             </div>

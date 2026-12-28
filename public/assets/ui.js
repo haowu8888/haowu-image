@@ -111,6 +111,7 @@ const I = (d, extra = '') => `<svg viewBox="0 0 24 24" fill="none" stroke="curre
 export const icons = {
   sparkle: I('<path d="M12 3l1.8 4.9L19 9.7l-5.2 1.8L12 16.5l-1.8-5L5 9.7l5.2-1.8z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/>'),
   wand: I('<path d="M15 4V2M15 10V8M11 6h2M17 6h2M3 21l12-12"/><path d="M18.5 9.5l1 1M18.5 2.5l1-1"/>'),
+  dice: I('<rect x="4" y="4" width="16" height="16" rx="3"/><circle cx="9" cy="9" r=".9" fill="currentColor"/><circle cx="15" cy="9" r=".9" fill="currentColor"/><circle cx="12" cy="12" r=".9" fill="currentColor"/><circle cx="9" cy="15" r=".9" fill="currentColor"/><circle cx="15" cy="15" r=".9" fill="currentColor"/>'),
   upload: I('<path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 16v3a1 1 0 001 1h14a1 1 0 001-1v-3"/>'),
   plus: I('<path d="M12 5v14M5 12h14"/>'),
   x: I('<path d="M6 6l12 12M18 6L6 18"/>'),

@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { draftValues, loadDraft, saveDraft } from '../public/assets/studio-drafts.js';
+import { createPromptPicker, EDIT_PROMPTS, promptPool, STYLE_PROMPTS } from '../public/assets/studio-prompts.js';
+import { DEFAULT_STYLES } from '../src/features/prompts.js';
 
 function storageArea() {
   const entries = new Map();
@@ -64,4 +66,40 @@ test('已有草稿时由用户选择是否导入游客内容', async () => {
 test('草稿恢复会核对当前可选风格、张数和画幅', () => {
   const result = draftValues({ prompt: 12, styleId: 'retired', ratio: 'invalid', count: 9, noText: 'false' }, first);
   assert.deepEqual(result, { prompt: '', styleId: 'none', ratio: '3:4', count: 4, noText: false });
+});
+
+test('随机提示词按风格与模式选池，覆盖所有内置风格且不连续重复', () => {
+  for (const s of DEFAULT_STYLES) {
+    if (s.id === 'none') continue;
+    assert.ok(STYLE_PROMPTS[s.id]?.length >= 4, `内置风格 ${s.id} 应有至少 4 条随机提示词`);
+  }
+  const picker = createPromptPicker({ random: () => 0.37 });
+
+  // 按指定风格抽满一轮不重复
+  const inkPool = promptPool({ styleId: 'ink', mode: 'text' });
+  const seenInk = new Set();
+  let current = '';
+  for (let i = 0; i < inkPool.length; i += 1) {
+    const next = picker.pick({ styleId: 'ink', mode: 'text', current });
+    assert.ok(inkPool.includes(next));
+    assert.notEqual(next, current);
+    seenInk.add(next);
+    current = next;
+  }
+  assert.equal(seenInk.size, inkPool.length);
+
+  // 新一轮重洗时也避开当前输入框已有内容
+  const nextRound = picker.pick({ styleId: 'ink', mode: 'text', current });
+  assert.ok(inkPool.includes(nextRound));
+  assert.notEqual(nextRound, current);
+
+  // 参考图改图模式只从改图提示词池抽取
+  const editPrompt = picker.pick({ styleId: 'ink', mode: 'edit' });
+  assert.ok(EDIT_PROMPTS.includes(editPrompt));
+
+  // 不加风格和自定义风格回落到通用视觉池（不含图文配图和海报）
+  const generalPool = promptPool({ styleId: 'none', mode: 'text' });
+  assert.deepEqual(promptPool({ styleId: 'custom-style', mode: 'text' }), generalPool);
+  for (const p of STYLE_PROMPTS.infographic) assert.ok(!generalPool.includes(p));
+  for (const p of STYLE_PROMPTS.poster) assert.ok(!generalPool.includes(p));
 });

@@ -1,13 +1,15 @@
 import { $, api, confirmDialog, esc, icons, login, ratioIcon, renderTopbar, setBalance, styleArt, toast, toastError } from './ui.js';
 import { draftValues, loadDraft, saveDraft as writeDraft } from './studio-drafts.js';
 import { StudioFeed } from './studio-feed.js';
+import { createPromptPicker } from './studio-prompts.js';
 import { ReferenceImages } from './studio-refs.js';
 import { renderGuest } from './studio-welcome.js';
 
 const promptEl = $('#prompt');
+const promptPicker = createPromptPicker();
 const COMPACT_STYLES = 6;
 const UNDO_MS = 20_000;
-const state = { me: null, styleId: null, ratio: null, count: 1, remixOf: null, submitting: false };
+const state = { me: null, styleId: null, ratio: null, count: 1, remixOf: null, submitting: false, lastRandomPrompt: null, undoPrompt: '', undoTimer: null };
 let refs;
 let feed;
 
@@ -60,6 +62,7 @@ function applySample(sample) {
   const style = state.me.styles.find((s) => s.id === sample.styleId);
   if (style) state.styleId = style.id;
   state.remixOf = null;
+  state.lastRandomPrompt = null;
   renderComposer();
   saveDraft();
   promptEl.focus({ preventScroll: true });
@@ -80,6 +83,20 @@ function renderStyles() {
       ${styleArt(s)}<span>${esc(s.name)}</span>
     </button>`).join('');
   $('#styleDesc').textContent = selected?.description || '';
+  updateRandomTitle();
+}
+
+function updateRandomTitle() {
+  const rand = $('#randomPrompt');
+  if (!rand || !state.me) return;
+  if (refs?.items.length) {
+    rand.title = '随机填入一条参考图改图提示词';
+    return;
+  }
+  const selected = state.me.styles.find((s) => s.id === state.styleId);
+  rand.title = selected && selected.id !== 'none'
+    ? `按「${selected.name}」风格随机填入提示词`
+    : '随机填入一条画面描述';
 }
 
 function renderComposer() {
@@ -92,6 +109,8 @@ function renderComposer() {
   const enh = $('#enhance');
   enh.hidden = !me.enhance;
   enh.innerHTML = `${icons.wand}AI 优化${me.pricing.enhance ? ` · ${me.pricing.enhance} 积分` : ''}`;
+  $('#randomPrompt').innerHTML = `${icons.dice}随机提示词`;
+  updateRandomTitle();
 }
 
 function updateCost() {
@@ -108,19 +127,25 @@ function updateCost() {
   buy.hidden = !(me.user && me.pass);
   if (me.pass) buy.href = me.pass.shopUrl;
   $('#count').textContent = `${promptEl.value.length} / ${promptEl.maxLength}`;
+  updateRandomTitle();
 }
 
 function bindComposer() {
   promptEl.addEventListener('input', () => {
+    state.lastRandomPrompt = null;
     updateCost();
     saveDraft();
   });
   promptEl.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) generate();
   });
+  $('#randomPrompt').onclick = rollPrompt;
   $('#clearPrompt').onclick = () => {
+    clearTimeout(state.undoTimer);
+    $('#undoPrompt')?.remove();
     promptEl.value = '';
     state.remixOf = null;
+    state.lastRandomPrompt = null;
     $('#isPublic').checked = false;
     updatePrivacy();
     updateCost();
@@ -169,6 +194,25 @@ function updatePrivacy() {
   $('#visibility').innerHTML = show ? `${icons.globe}所有人可见` : `${icons.lock}仅自己可见`;
 }
 
+function rollPrompt() {
+  const mode = refs.items.length ? 'edit' : 'text';
+  const prev = promptEl.value;
+  const next = promptPicker.pick({ styleId: state.styleId, mode, current: prev });
+  if (prev.trim() && prev !== state.lastRandomPrompt) {
+    state.undoPrompt = prev;
+    showUndo('撤销');
+  }
+  promptEl.value = next;
+  state.lastRandomPrompt = next;
+  state.remixOf = null;
+  updateCost();
+  saveDraft();
+  const btn = $('#randomPrompt');
+  btn.classList.remove('rolling');
+  void btn.offsetWidth;
+  btn.classList.add('rolling');
+}
+
 async function enhance() {
   if (!state.me.user) return login(state.me);
   const text = promptEl.value.trim();
@@ -179,10 +223,11 @@ async function enhance() {
   try {
     const r = await api('/api/prompt/enhance', { method: 'POST', body: { prompt: text, styleId: state.styleId } });
     state.undoPrompt = text;
+    state.lastRandomPrompt = null;
     promptEl.value = r.prompt;
     setBalance(r.balance);
     saveDraft();
-    showUndo();
+    showUndo('撤销优化');
   } catch (err) {
     toastError(err);
   } finally {
@@ -191,21 +236,25 @@ async function enhance() {
   }
 }
 
-function showUndo() {
-  $('#undoEnhance')?.remove();
+function showUndo(label = '撤销优化') {
+  clearTimeout(state.undoTimer);
+  $('#undoPrompt')?.remove();
   const b = document.createElement('button');
   b.className = 'chip-btn';
-  b.id = 'undoEnhance';
+  b.id = 'undoPrompt';
   b.type = 'button';
-  b.textContent = '撤销优化';
+  b.textContent = label;
   b.onclick = () => {
+    clearTimeout(state.undoTimer);
     promptEl.value = state.undoPrompt;
+    state.lastRandomPrompt = null;
     b.remove();
     updateCost();
     saveDraft();
+    promptEl.focus();
   };
   $('#clearPrompt').after(b);
-  setTimeout(() => b.remove(), UNDO_MS);
+  state.undoTimer = setTimeout(() => b.remove(), UNDO_MS);
 }
 
 async function generate() {
@@ -251,6 +300,7 @@ async function applyRemix(id) {
     if (state.me.styles.some((s) => s.id === g.styleId)) state.styleId = g.styleId;
     if (state.me.ratios.includes(g.ratio)) state.ratio = g.ratio;
     state.remixOf = g.id;
+    state.lastRandomPrompt = null;
     renderComposer();
     saveDraft();
     toast('已填好同款参数，可以改改再生成', 'ok');
@@ -266,6 +316,7 @@ function reuse(item) {
   if (state.me.ratios.includes(item.ratio)) state.ratio = item.ratio;
   $('#noText').checked = Boolean(item.noText);
   refs.restore(item.refIds || []);
+  state.lastRandomPrompt = null;
   renderComposer();
   saveDraft();
   window.scrollTo({ top: 0, behavior: 'smooth' });
