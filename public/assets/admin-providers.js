@@ -1,4 +1,4 @@
-import { $, api, confirmDialog, esc, toast, toastError } from './ui.js';
+import { $, api, confirmDialog, esc, formatTime, toast, toastError } from './ui.js';
 import { matchesKeywords, modelLookupDialog } from './admin-provider-models.js';
 import { providerForm } from './admin-provider-form.js';
 
@@ -20,6 +20,22 @@ const DEFAULT_TEST_PROMPT = '一只坐在阳光窗台上的橘猫，温暖简约
 const formatBytes = (n) => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(2)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
 const formatSec = (ms) => (ms ? `${(ms / 1000).toFixed(1)}s` : '—');
 const formatRemain = (sec) => (sec >= 60 ? `${Math.floor(sec / 60)}分${sec % 60 ? `${sec % 60}秒` : ''}` : `${sec}秒`);
+
+function attemptBadge({ ok }) {
+  return ok ? '<span class="pill ok">成功</span>' : '<span class="pill bad">失败</span>';
+}
+
+function renderRecentAttempts(attempts) {
+  return `<details class="prov-attempts">
+    <summary title="从左到右由新到旧，展开查看详情"><span class="prov-attempt-badges">${attempts.map(attemptBadge).join('')}</span></summary>
+    <ul>${attempts.map((attempt) => `<li>
+      ${attemptBadge(attempt)}
+      <time class="muted" datetime="${esc(attempt.createdAt)}">${esc(formatTime(attempt.createdAt))}</time>
+      <span class="muted">${attempt.ms} ms</span>
+      ${attempt.error ? `<div class="err-cell">${esc(attempt.error)}</div>` : ''}
+    </li>`).join('')}</ul>
+  </details>`;
+}
 
 function formatTestResult(r) {
   if (!r.ok) return `<span class="pill bad">失败</span> <span class="muted">${esc(r.error)}</span>`;
@@ -106,7 +122,7 @@ export async function providers() {
           ${modelStats.length ? `<details class="prov-models-detail">
             <summary>按模型细分统计（${modelStats.length}）</summary>
             <div class="table-wrap"><table class="tbl compact">
-              <thead><tr><th>模型</th><th class="num">总数</th><th class="num">成功</th><th class="num">失败</th><th class="num">成功率</th><th class="num">均耗时</th><th>最近报错</th></tr></thead>
+              <thead><tr><th>模型</th><th class="num">总数</th><th class="num">成功</th><th class="num">失败</th><th class="num">成功率</th><th class="num">均耗时</th><th>最近调用</th></tr></thead>
               <tbody>${modelStats.map((m) => `<tr>
                 <td><code>${esc(m.model)}</code></td>
                 <td class="num">${m.total}</td>
@@ -114,7 +130,7 @@ export async function providers() {
                 <td class="num ${m.failed ? 'num-bad' : ''}">${m.failed}</td>
                 <td class="num"><span class="pill ${m.ok / m.total >= 0.8 ? 'ok' : m.ok / m.total >= 0.4 ? 'warn' : 'bad'}">${Math.round((m.ok / m.total) * 100)}%</span></td>
                 <td class="num">${formatSec(m.avgMs)}</td>
-                <td class="err-cell">${esc(m.lastError || '—')}</td>
+                <td>${renderRecentAttempts(m.recentAttempts)}</td>
               </tr>`).join('')}</tbody>
             </table></div>
           </details>` : ''}

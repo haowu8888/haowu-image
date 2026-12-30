@@ -201,6 +201,9 @@ const MIGRATIONS = [
   `
   ALTER TABLE providers ADD COLUMN weight INTEGER NOT NULL DEFAULT 1
     CHECK (typeof(weight) = 'integer' AND weight > 0);
+  `,
+  `
+  CREATE INDEX attempts_provider_model_time ON attempts(provider_id, model, created_at DESC, id DESC);
   `
 ];
 

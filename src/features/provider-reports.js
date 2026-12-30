@@ -2,12 +2,52 @@ import { badRequest, notFound } from '../shared/errors.js';
 import { maskKey, now, shortId } from '../shared/util.js';
 
 const STATS_RANGES = { '24h': 86400_000, '7d': 7 * 86400_000, '30d': 30 * 86400_000, all: 0 };
+const RECENT_ATTEMPT_LIMIT = 5;
 const DEFAULT_TEST_PROMPT = '一只坐在阳光窗台上的橘猫，温暖简约插画风格';
 const IMAGE_MODEL_RE = /image|img|dall|seedream|flux|banana|imagen|kling|grok|midjourney|\bmj\b|ideogram|wanx|cogview|recraft|kolors|jimeng|sd3|sdxl|stable-diffusion|kontext|hidream|bagel/i;
 
 function rangeSince(range) {
   const ms = STATS_RANGES[range] ?? 0;
   return ms ? new Date(Date.now() - ms).toISOString() : null;
+}
+
+function modelStatsByProvider(db, since) {
+  const whereTime = since ? 'AND created_at >= ?' : '';
+  const timeArgs = since ? [since] : [];
+  const models = db.prepare(`
+    SELECT provider_id,
+           model,
+           COUNT(*) AS total,
+           SUM(ok != 0) AS ok,
+           SUM(ok = 0) AS failed,
+           CAST(AVG(CASE WHEN ok != 0 THEN ms END) AS INTEGER) AS avgMs,
+           MAX(created_at) AS lastAt,
+           (SELECT a2.error FROM attempts a2
+            WHERE a2.provider_id = attempts.provider_id AND a2.model = attempts.model AND a2.ok = 0 ${whereTime}
+            ORDER BY a2.id DESC LIMIT 1) AS lastError
+    FROM attempts
+    WHERE provider_id IS NOT NULL ${whereTime}
+    GROUP BY provider_id, model
+    ORDER BY total DESC, model ASC
+  `).all(...timeArgs, ...timeArgs);
+  const recentAttempts = db.prepare(`
+    SELECT ok, ms, error, created_at AS createdAt
+    FROM attempts
+    WHERE provider_id = ? AND model = ? ${whereTime}
+    ORDER BY created_at DESC, id DESC
+    LIMIT ?
+  `);
+  const byId = new Map();
+  for (const { provider_id: id, lastError, ...stats } of models) {
+    if (!byId.has(id)) byId.set(id, []);
+    byId.get(id).push({
+      ...stats,
+      lastError: lastError ?? '',
+      recentAttempts: recentAttempts.all(id, stats.model, ...timeArgs, RECENT_ATTEMPT_LIMIT)
+        .map((attempt) => ({ ...attempt, ok: Boolean(attempt.ok) }))
+    });
+  }
+  return byId;
 }
 
 export function providerReports({ db, list, get, cooldown, hostOf, callRaw, generateOnceDetailed }) {
@@ -29,39 +69,7 @@ export function providerReports({ db, list, get, cooldown, hostOf, callRaw, gene
       `).all(...timeArgs);
       const byId = new Map(rows.map((r) => [r.provider_id, { total: r.total, ok: r.ok, failed: r.failed, avgMs: r.avgMs ?? null }]));
 
-      const modelRows = db.prepare(`
-        SELECT provider_id,
-               model,
-               COUNT(*) AS total,
-               COALESCE(SUM(CASE WHEN ok != 0 THEN 1 ELSE 0 END), 0) AS ok,
-               COALESCE(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END), 0) AS failed,
-               CAST(AVG(CASE WHEN ok != 0 THEN ms END) AS INTEGER) AS avgMs,
-               MAX(created_at) AS lastAt,
-               (SELECT a2.error FROM attempts a2
-                WHERE a2.provider_id = attempts.provider_id AND a2.model = attempts.model AND a2.ok = 0 ${since ? 'AND a2.created_at >= ?' : ''}
-                ORDER BY a2.id DESC LIMIT 1) AS lastError
-        FROM attempts
-        WHERE provider_id IS NOT NULL ${whereTime}
-        GROUP BY provider_id, model
-        ORDER BY total DESC, model ASC
-      `).all(...(since ? [since, since] : []));
-      const modelsById = new Map();
-      for (const r of modelRows) {
-        let arr = modelsById.get(r.provider_id);
-        if (!arr) {
-          arr = [];
-          modelsById.set(r.provider_id, arr);
-        }
-        arr.push({
-          model: r.model,
-          total: r.total,
-          ok: r.ok,
-          failed: r.failed,
-          avgMs: r.avgMs ?? null,
-          lastAt: r.lastAt,
-          lastError: r.lastError || ''
-        });
-      }
+      const modelsById = modelStatsByProvider(db, since);
 
       return list().map((p) => {
         const coolingDetails = [];

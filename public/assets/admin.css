@@ -54,6 +54,10 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
 .prov-models-detail summary:hover { color: var(--text); }
 .prov-models-detail .table-wrap { margin-top: 8px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 4px 6px; }
 .tbl.compact th, .tbl.compact td { padding: 6px 8px; font-size: 12px; }
+.prov-attempt-badges { display: inline-flex; gap: 4px; vertical-align: middle; white-space: nowrap; }
+.prov-attempts ul { display: grid; gap: 6px; padding: 0; margin: 8px 0 0; list-style: none; }
+.prov-attempts time { white-space: nowrap; }
+.prov-attempts .err-cell { margin-top: 3px; white-space: pre-wrap; }
 .range-tabs { display: inline-flex; gap: 4px; flex-wrap: wrap; }
 .key-once {
   margin: 0 0 12px;
