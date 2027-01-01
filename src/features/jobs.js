@@ -1,11 +1,11 @@
 import { readFileSync } from 'node:fs';
-import { tx } from '../db/connection.js';
-import { AppError, badRequest, conflict, notFound, tooManyRequests, unavailable } from '../shared/errors.js';
-import { now, shortId } from '../shared/util.js';
-import { buildPrompt } from './prompts.js';
+import { badRequest, conflict, notFound, unavailable } from '../shared/errors.js';
+import { now } from '../shared/util.js';
+import { createJobBatches } from './job-batches.js';
+import { CHARGING, createJobBilling } from './job-billing.js';
+import { buildPrompt, MAX_PROMPT_LENGTH } from './prompts.js';
 
 const REFUND_INTERVAL_MS = 5 * 60_000;
-const MAX_PROMPT = 4000;
 const MAX_REFS = 4;
 const JOB_DEADLINE_MS = 12 * 60_000;
 
@@ -15,17 +15,17 @@ const JOB_DEADLINE_MS = 12 * 60_000;
  * 进程重启时把「生成中」的任务放回队列重跑，没退成的费用再退一次。
  */
 export function createJobs({ db, settings, providers, images, wallet, styles, log = console }) {
-  const running = new Set();
+  const running = new Map();
   let refundTimer = null;
-  const refunding = new Set();
+  const billing = createJobBilling({ db, wallet, log });
+  const batches = createJobBatches({ db, settings, images, providers, styles });
 
   const get = (id) => db.prepare('SELECT * FROM generations WHERE id = ? AND deleted_at IS NULL').get(id);
-  const userById = (id) => db.prepare('SELECT * FROM users WHERE id = ?').get(id);
 
   function validate(user, input) {
     const prompt = String(input.prompt ?? '').trim();
     if (!prompt) throw badRequest('先写点提示词');
-    if (prompt.length > MAX_PROMPT) throw badRequest(`提示词最多 ${MAX_PROMPT} 字`);
+    if (prompt.length > MAX_PROMPT_LENGTH) throw badRequest(`提示词最多 ${MAX_PROMPT_LENGTH} 字`);
     const ratios = settings.get('ratios');
     const ratio = ratios.find((r) => r.id === input.ratio) || ratios[0];
     const limits = settings.get('limits');
@@ -47,80 +47,36 @@ export function createJobs({ db, settings, providers, images, wallet, styles, lo
     return { prompt, ratio, count, style, refIds, noText: Boolean(input.noText), isPublic: Boolean(input.isPublic), remixOf };
   }
 
-  function checkQuota(user, count) {
-    const limits = settings.get('limits');
-    const pending = db.prepare("SELECT COUNT(*) AS n FROM generations WHERE user_id = ? AND status IN ('queued','running')").get(user.id).n;
-    if (pending + count > limits.maxPending) throw tooManyRequests(`你有 ${pending} 张还在排队，等出图后再生成（最多同时排 ${limits.maxPending} 张）`);
-    const dayStart = new Date(Date.now() + 8 * 3600_000);
-    dayStart.setUTCHours(0, 0, 0, 0);
-    const since = new Date(dayStart.getTime() - 8 * 3600_000).toISOString();
-    const today = db.prepare('SELECT COUNT(*) AS n FROM generations WHERE user_id = ? AND created_at >= ?').get(user.id, since).n;
-    if (today + count > limits.dailyPerUser) throw tooManyRequests(`今天已生成 ${today} 张，到上限了（每天 ${limits.dailyPerUser} 张），明天再来`);
-  }
-
   async function create(user, input) {
     const v = validate(user, input);
     if (!providers.hasCandidates({ needEdit: v.refIds.length > 0 })) {
       throw unavailable(v.refIds.length ? '暂时没有可用的改图接口，请先不加参考图' : '生图服务还没配置好，请稍后再来', 'NO_PROVIDER');
     }
-    checkQuota(user, v.count);
     const mode = v.refIds.length ? 'edit' : 'text';
     const cost = settings.get('pricing')[mode];
-    const finalPrompt = buildPrompt({ prompt: v.prompt, style: v.style, safety: settings.get('safety'), noText: v.noText });
-    const batchId = shortId(10);
-    const t = now();
-    const ids = [];
-    tx(db, () => {
-      const stmt = db.prepare(`
-        INSERT INTO generations (id, batch_id, user_id, mode, prompt, final_prompt, style_id, ratio, size, ref_ids, no_text, cost, is_public, remix_of, created_at, status, error)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'failed', '扣费中')
-      `);
-      for (let i = 0; i < v.count; i += 1) {
-        const id = shortId(12);
-        stmt.run(id, batchId, user.id, mode, v.prompt, finalPrompt, v.style?.id ?? null, v.ratio.id, v.ratio.size,
-          JSON.stringify(v.refIds), v.noText ? 1 : 0, cost, v.isPublic ? 1 : 0, v.remixOf, t);
-        ids.push(id);
-      }
-    });
-    const balance = await chargeBatch(user, { batchId, ids, cost });
-    db.prepare(`UPDATE generations SET status = 'queued', error = '' WHERE batch_id = ?`).run(batchId);
-    if (v.remixOf) db.prepare('UPDATE generations SET remixes = remixes + 1 WHERE id = ?').run(v.remixOf);
-    kick();
-    return { batchId, ids, balance };
+    const item = {
+      mode, cost, prompt: v.prompt, final_prompt: buildPrompt({ prompt: v.prompt, style: v.style, safety: settings.get('safety'), noText: v.noText }),
+      style_id: v.style?.id ?? null, ratio: v.ratio.id, size: v.ratio.size, ref_ids: JSON.stringify(v.refIds),
+      no_text: Number(v.noText), is_public: Number(v.isPublic), remix_of: v.remixOf
+    };
+    return submit(user, batches.reserve(user.id, Array(v.count).fill(item)), { remixOf: v.remixOf });
   }
 
-  async function chargeBatch(user, { batchId, ids, cost }) {
-    let balance;
+  async function submit(user, reservation, options) {
+    const balance = await billing.chargeBatch(user, reservation);
     try {
-      for (const id of ids) {
-        balance = await wallet.consume(user, cost, `gen:${id}`, `生成图片 ${id}`);
-        db.prepare('UPDATE generations SET charged = 1 WHERE id = ?').run(id);
-      }
-      return balance;
-    } catch (err) {
-      // 先持久化批次取消，再发起远程退款，保证中途重启也能补退。
-      cancelCharging(batchId);
-      for (const id of ids) await refund(id);
-      const pending = db.prepare('SELECT 1 FROM generations WHERE batch_id = ? AND refunded = 0').get(batchId);
-      db.prepare('DELETE FROM generations WHERE batch_id = ? AND refunded = 1').run(batchId);
-      if (!(err instanceof AppError)) throw err;
-      const current = userById(user.id).balance;
-      const reason = err.code === 'INSUFFICIENT_POINTS' ? `积分不够，本次需要 ${cost * ids.length} 积分，余额 ${current}` : err.message;
-      const note = pending ? '，已扣积分正在退回' : '';
-      throw new AppError(err.status, err.code, reason + note, { ...err.extra, need: cost * ids.length, balance: current, refundPending: !!pending });
+      batches.enqueue(reservation, options);
+    } catch (error) {
+      await billing.cancelBatch(reservation, error.message);
+      throw error;
     }
-  }
-
-  function cancelCharging(batchId) {
-    tx(db, () => {
-      db.prepare("DELETE FROM generations WHERE batch_id = ? AND error = '扣费中' AND (charged = 0 OR refunded = 1 OR cost = 0)").run(batchId);
-      db.prepare("UPDATE generations SET error = '批次扣费未完成', is_public = 0 WHERE batch_id = ? AND error = '扣费中'").run(batchId);
-    });
+    kick();
+    return { batchId: options.retryBatchId ?? reservation.batchId, ids: reservation.ids, balance };
   }
 
   /** 取下一个能跑的任务：最早排队、且这个用户没超过每人并发 */
   function next(limits) {
-    const busy = db.prepare("SELECT user_id, COUNT(*) AS n FROM generations WHERE status = 'running' GROUP BY user_id").all();
+    const busy = db.prepare("SELECT user_id, COUNT(*) AS n FROM generations WHERE status = 'running' AND deleted_at IS NULL GROUP BY user_id").all();
     const full = busy.filter((b) => b.n >= limits.perUserRunning).map((b) => b.user_id);
     const sql = `SELECT * FROM generations WHERE status = 'queued' AND deleted_at IS NULL
       ${full.length ? `AND user_id NOT IN (${full.map(() => '?').join(',')})` : ''} ORDER BY created_at, id LIMIT 1`;
@@ -132,17 +88,46 @@ export function createJobs({ db, settings, providers, images, wallet, styles, lo
     while (running.size < limits.concurrency) {
       const job = next(limits);
       if (!job) return;
-      const claimed = db.prepare("UPDATE generations SET status = 'running', started_at = ? WHERE id = ? AND status = 'queued'").run(now(), job.id).changes;
+      const started = now();
+      const claimed = db.prepare(`UPDATE generations SET status = 'running', started_at = ?
+        WHERE id = ? AND status = 'queued' AND deleted_at IS NULL`).run(started, job.id).changes;
       if (!claimed) continue;
-      running.add(job.id);
-      run(job).catch((err) => log.error?.(`任务 ${job.id} 异常：${err.stack || err.message}`)).finally(() => {
+      const controller = new AbortController();
+      running.set(job.id, controller);
+      const claimedJob = { ...job, started_at: started };
+      run(claimedJob, controller.signal).catch(async (err) => {
+        log.error?.(`任务 ${job.id} 异常：${err.stack || err.message}`);
+        await fail(claimedJob, '生成任务异常，请稍后再试');
+      }).finally(() => {
         running.delete(job.id);
         kick();
       });
     }
   }
 
-  async function run(job) {
+  async function saveResult(job, { buffer, candidate, signal, started, attempted }) {
+    if (signal.aborted) return;
+    let saved;
+    try {
+      saved = await images.saveGenerated(job.id, buffer);
+    } finally {
+      if (signal.aborted) images.removeGenerated(job.id);
+    }
+    if (signal.aborted) return;
+    const host = providers.hostOf(candidate.provider);
+    providers.markOk(candidate);
+    db.prepare('INSERT INTO attempts (generation_id, provider_id, provider, model, ok, ms, created_at) VALUES (?, ?, ?, ?, 1, ?, ?)')
+      .run(job.id, candidate.provider.id, host, candidate.model, Date.now() - attempted, now());
+    const done = now();
+    const result = db.prepare(`
+      UPDATE generations SET status = 'done', provider = ?, model = ?, width = ?, height = ?, ext = ?, bytes = ?,
+        duration_ms = ?, finished_at = ?, published_at = CASE WHEN is_public = 1 THEN ? ELSE published_at END, error = ''
+      WHERE id = ? AND status = 'running' AND deleted_at IS NULL
+    `).run(host, candidate.model, saved.width, saved.height, saved.ext, saved.bytes, Date.now() - started, done, done, job.id);
+    if (!result.changes) images.removeGenerated(job.id);
+  }
+
+  async function run(job, signal) {
     const started = Date.now();
     const limits = settings.get('limits');
     const refIds = JSON.parse(job.ref_ids);
@@ -159,24 +144,18 @@ export function createJobs({ db, settings, providers, images, wallet, styles, lo
         errors.push('生成超时');
         break;
       }
-      if (!get(job.id)) return; // 用户在生成中删了
+      if (signal.aborted) return;
       const t = Date.now();
       const host = providers.hostOf(c.provider);
       try {
-        const buffer = await providers.generateOnce(c, { prompt: job.final_prompt, size: job.size, refs });
-        const saved = await images.saveGenerated(job.id, buffer);
-        providers.markOk(c);
-        db.prepare('INSERT INTO attempts (generation_id, provider_id, provider, model, ok, ms, created_at) VALUES (?, ?, ?, ?, 1, ?, ?)')
-          .run(job.id, c.provider.id, host, c.model, Date.now() - t, now());
-        const done = now();
-        db.prepare(`
-          UPDATE generations SET status = 'done', provider = ?, model = ?, width = ?, height = ?, ext = ?, bytes = ?,
-            duration_ms = ?, finished_at = ?, published_at = CASE WHEN is_public = 1 THEN ? ELSE published_at END, error = ''
-          WHERE id = ?
-        `).run(host, c.model, saved.width, saved.height, saved.ext, saved.bytes, Date.now() - started, done, done, job.id);
-        if (!get(job.id)) images.removeGenerated(job.id);
+        const buffer = await providers.generateOnce(c, { prompt: job.final_prompt, size: job.size, refs, signal });
+        await saveResult(job, { buffer, candidate: c, signal, started, attempted: t });
         return;
       } catch (err) {
+        if (signal.aborted) {
+          if (err !== signal.reason && err.name !== 'AbortError') log.warn?.(`已取消的任务 ${job.id}：${err.message}`);
+          return;
+        }
         const reason = err.name === 'TimeoutError' ? '接口超时' : err.message;
         errors.push(reason);
         providers.markFailed(c, err);
@@ -189,47 +168,34 @@ export function createJobs({ db, settings, providers, images, wallet, styles, lo
   }
 
   async function fail(job, error) {
-    db.prepare("UPDATE generations SET status = 'failed', error = ?, finished_at = ?, duration_ms = ? WHERE id = ?")
+    const result = db.prepare(`UPDATE generations SET status = 'failed', error = ?, finished_at = ?, duration_ms = ?
+      WHERE id = ? AND status = 'running' AND deleted_at IS NULL`)
       .run(error, now(), job.started_at ? Date.now() - Date.parse(job.started_at) : null, job.id);
-    await refund(job.id);
-  }
-
-  async function refund(id) {
-    const job = db.prepare('SELECT * FROM generations WHERE id = ?').get(id);
-    if (!job || !job.charged || job.refunded || job.cost <= 0 || refunding.has(id)) return;
-    refunding.add(id);
-    try {
-      await wallet.refund(userById(job.user_id), `gen:${id}`);
-      db.prepare('UPDATE generations SET refunded = 1 WHERE id = ?').run(id);
-    } catch (err) {
-      log.error?.(`退费失败 ${id}：${err.message}（稍后重试）`);
-    } finally {
-      refunding.delete(id);
-    }
-  }
-
-  /** 补退：失败了但还没退成的（通行证当时连不上），每 5 分钟试一次 */
-  async function retryRefunds() {
-    const rows = db.prepare("SELECT id FROM generations WHERE status = 'failed' AND charged = 1 AND refunded = 0 AND cost > 0 AND error != '扣费中'").all();
-    for (const r of rows) await refund(r.id);
+    if (result.changes) await billing.refund(job.id);
   }
 
   return {
     create,
     kick,
     get,
-    refund,
-    retryRefunds,
+    refund: billing.refund,
+    retryRefunds: billing.retryRefunds,
+    retryQuote: (user, batchId) => batches.retryQuote(user.id, batchId),
+    retry(user, batchId, confirmation) {
+      const reservation = batches.reserveRetry(user.id, batchId, confirmation);
+      return submit(user, reservation, { retryBatchId: batchId });
+    },
     running: () => running.size,
     start() {
       // 上次进程退出时还在生成的，放回队列重跑（费用已扣过，不再扣）
-      const n = db.prepare("UPDATE generations SET status = 'queued', started_at = NULL WHERE status = 'running'").run().changes;
+      db.prepare(`UPDATE generations SET status = 'failed', error = '已删除', finished_at = COALESCE(finished_at, deleted_at)
+        WHERE deleted_at IS NOT NULL AND status IN ('running','queued')`).run();
+      const n = db.prepare("UPDATE generations SET status = 'queued', started_at = NULL WHERE status = 'running' AND deleted_at IS NULL").run().changes;
       if (n) log.info?.(`${n} 个中断的任务重新排队`);
       // 只有整批扣费完成且明确入队的任务可以出图，旧版滞留的扣费记录也按取消处理。
-      const interrupted = db.prepare("SELECT DISTINCT batch_id FROM generations WHERE error = '扣费中'").all();
-      for (const { batch_id } of interrupted) cancelCharging(batch_id);
+      billing.recoverCharging();
       kick();
-      const retry = () => retryRefunds().catch((err) => log.error?.(`补退任务异常：${err.message}`));
+      const retry = () => billing.retryRefunds().catch((err) => log.error?.(`补退任务异常：${err.message}`));
       retry();
       refundTimer = setInterval(retry, REFUND_INTERVAL_MS);
       refundTimer.unref();
@@ -237,15 +203,20 @@ export function createJobs({ db, settings, providers, images, wallet, styles, lo
     stop() {
       clearInterval(refundTimer);
     },
-    /** 用户删除自己的作品：排队中的退费；生成中的等跑完自动丢弃 */
-    async remove(user, id) {
+    async remove(user, id, { cancelOnly = false } = {}) {
       const job = get(id);
-      if (!job || (job.user_id !== user.id && user.role !== 'admin')) throw notFound('作品不存在');
-      db.prepare("UPDATE generations SET deleted_at = ?, is_public = 0 WHERE id = ?").run(now(), id);
-      if (job.status === 'queued') {
-        db.prepare("UPDATE generations SET status = 'failed', error = '已删除' WHERE id = ?").run(id);
-        await refund(id);
+      if (!job || job.error === CHARGING || (job.user_id !== user.id && user.role !== 'admin')) throw notFound('作品不存在');
+      if (job.status === 'queued' || job.status === 'running') {
+        const at = now();
+        db.prepare(`UPDATE generations SET deleted_at = ?, is_public = 0, status = 'failed', error = '已删除',
+          finished_at = ?, duration_ms = ? WHERE id = ?`)
+          .run(at, at, job.started_at ? Date.now() - Date.parse(job.started_at) : null, id);
+        running.get(id)?.abort();
+        await billing.refund(id);
+        return;
       }
+      if (cancelOnly) throw conflict('这张图已结束，作品状态已更新');
+      db.prepare('UPDATE generations SET deleted_at = ?, is_public = 0 WHERE id = ?').run(now(), id);
       if (job.status === 'done') images.removeGenerated(id);
     },
     setPublic(user, id, isPublic) {

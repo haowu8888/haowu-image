@@ -15,7 +15,7 @@ export class ApiError extends Error {
   }
 }
 
-export async function api(path, { method = 'GET', body, raw, headers } = {}) {
+export async function api(path, { method = 'GET', body, raw, headers, format } = {}) {
   const init = { method, headers: { ...headers }, credentials: 'same-origin' };
   if (raw) init.body = raw;
   else if (body !== undefined) {
@@ -28,6 +28,7 @@ export async function api(path, { method = 'GET', body, raw, headers } = {}) {
   } catch {
     throw new ApiError(0, { message: '网络断了，检查一下网络再试' });
   }
+  if (res.ok && format === 'blob') return res.blob();
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new ApiError(res.status, data.error || {});
   return data;

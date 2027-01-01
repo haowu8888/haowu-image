@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { draftValues, loadDraft, saveDraft } from '../public/assets/studio-drafts.js';
+import { StudioFeed } from '../public/assets/studio-feed.js';
 import { createPromptPicker, EDIT_PROMPTS, promptPool, STYLE_PROMPTS } from '../public/assets/studio-prompts.js';
 import { DEFAULT_STYLES } from '../src/features/prompts.js';
 
@@ -28,6 +29,28 @@ const guest = account();
 const first = account(1);
 const second = account(2);
 const draft = { prompt: '日出', styleId: 'photo', ratio: '1:1', count: 2, noText: true };
+
+test('作品历史丢弃晚到的旧搜索响应及其分页游标', async (t) => {
+  const requests = new Map();
+  t.mock.method(globalThis, 'fetch', (path) => {
+    const query = new URL(path, 'https://example.test').searchParams.get('q');
+    const request = Promise.withResolvers();
+    requests.set(query, request);
+    return request.promise;
+  });
+  const view = Object.assign(Object.create(StudioFeed.prototype), {
+    query: '旧搜索', items: [], pending: new Map(), renderFeed() {}
+  });
+  const older = view.loadMine();
+  view.query = '新搜索';
+  const latest = view.loadMine();
+  requests.get('新搜索').resolve(Response.json({ items: [{ id: 'new', status: 'done' }], next: null }));
+  await latest;
+  requests.get('旧搜索').resolve(Response.json({ items: [{ id: 'old', status: 'done' }], next: 40 }));
+  await older;
+  assert.equal(view.items[0].id, 'new');
+  assert.equal(view.next, null);
+});
 
 test('换号和退出都不读取前一个账号的草稿，也不继承旧版公开选项', async () => {
   const storage = createStorage();

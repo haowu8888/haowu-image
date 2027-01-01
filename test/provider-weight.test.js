@@ -30,6 +30,7 @@ test('升级已有接口后默认权重为 1，迁移可重复执行', (t) => {
     CREATE TABLE providers (id INTEGER PRIMARY KEY);
     INSERT INTO providers VALUES (1);
     CREATE TABLE attempts (id INTEGER PRIMARY KEY, provider_id INTEGER, model TEXT, created_at TEXT);
+    CREATE TABLE generations (id TEXT PRIMARY KEY, batch_id TEXT, user_id INTEGER, error TEXT, charged INTEGER, cost INTEGER);
   `);
   migrate(db);
   migrate(db);

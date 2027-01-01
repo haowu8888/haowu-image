@@ -19,6 +19,8 @@ import { createJobs } from './features/jobs.js';
 import { createEnhancer } from './features/enhance.js';
 import { createGateway } from './features/gateway.js';
 import { authorName, createGallery, viewGeneration } from './features/gallery.js';
+import { CHARGING, PENDING_REFUNDS } from './features/job-billing.js';
+import { registerStudioRoutes } from './features/studio-routes.js';
 
 const PUBLIC_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', 'public');
 const MAX_UPLOAD_BYTES = 12 * 1024 * 1024;
@@ -215,6 +217,12 @@ export function createApp({ db, config, fetchImpl = fetch, log = console }) {
     sendJson(res, 200, { ok: true, balance: await wallet.balance(user, { force: true }) });
   });
 
+  r('POST', '/api/generations/:id/cancel', async ({ res, user, params }) => {
+    auth.require(user);
+    await jobs.remove(user, params.id, { cancelOnly: true });
+    sendJson(res, 200, { ok: true, balance: await wallet.balance(user, { force: true }) });
+  });
+
   r('POST', '/api/prompt/enhance', async ({ res, user, body }) => {
     auth.require(user);
     limits.enhance.hit(user.id);
@@ -251,6 +259,7 @@ export function createApp({ db, config, fetchImpl = fetch, log = console }) {
     auth.requireAdmin(ctx.user);
     return handler(ctx);
   });
+  registerStudioRoutes({ r, admin, db, auth, jobs, images, settings, styles, limits });
 
   admin('GET', '/overview', ({ res }) => {
     const day = new Date(Date.now() - 86400_000).toISOString();
@@ -266,7 +275,7 @@ export function createApp({ db, config, fetchImpl = fetch, log = console }) {
       running: jobs.running(),
       publicImages: one("SELECT COUNT(*) AS n FROM generations WHERE is_public = 1 AND hidden = 0 AND status = 'done' AND deleted_at IS NULL").n,
       avgMs24h: one("SELECT CAST(AVG(duration_ms) AS INTEGER) AS n FROM generations WHERE status = 'done' AND finished_at >= ?", day).n,
-      pendingRefunds: one("SELECT COUNT(*) AS n FROM generations WHERE status = 'failed' AND charged = 1 AND refunded = 0 AND cost > 0 AND error != '扣费中'").n,
+      pendingRefunds: one(`SELECT COUNT(*) AS n FROM generations WHERE ${PENDING_REFUNDS}`).n,
       gateway24h: one("SELECT COUNT(*) AS n FROM gateway_logs WHERE status = 'done' AND created_at >= ?", day).n,
       gatewayFailed24h: one("SELECT COUNT(*) AS n FROM gateway_logs WHERE status = 'failed' AND created_at >= ?", day).n,
       providerStats: providers.stats(),
@@ -615,7 +624,8 @@ export function createApp({ db, config, fetchImpl = fetch, log = console }) {
   function cleanup() {
     auth.purgeExpired();
     const cutoff = new Date(Date.now() - 30 * 86400_000).toISOString();
-    const busy = new Set(db.prepare("SELECT ref_ids FROM generations WHERE status IN ('queued','running')").all().flatMap((g) => JSON.parse(g.ref_ids)));
+    const busy = new Set(db.prepare("SELECT ref_ids FROM generations WHERE status IN ('queued','running') OR error = ?")
+      .all(CHARGING).flatMap((g) => JSON.parse(g.ref_ids)));
     for (const up of db.prepare('SELECT id FROM uploads WHERE created_at < ?').all(cutoff)) {
       if (busy.has(up.id)) continue;
       images.removeUpload(up.id);

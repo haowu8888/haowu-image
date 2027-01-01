@@ -1,9 +1,10 @@
 import { logs } from './admin-logs.js';
 import { providers } from './admin-providers.js';
+import { refunds } from './admin-refunds.js';
 import { $, $$, api, confirmDialog, copyText, esc, formatTime, promptDialog, renderTopbar, styleArt, toast, toastError } from './ui.js';
 
 const view = $('#view');
-const VIEWS = { overview, providers, logs, styles, settings, works, users };
+const VIEWS = { overview, providers, logs, styles, settings, works, users, refunds };
 init().catch(toastError);
 
 async function init() {
@@ -18,7 +19,7 @@ async function init() {
 }
 
 function route() {
-  const name = location.hash.slice(1) || 'overview';
+  const name = location.hash.slice(1).split('?')[0] || 'overview';
   const fn = VIEWS[name] || overview;
   for (const a of $$('#adminNav a')) a.classList.toggle('on', a.getAttribute('href') === `#${name}`);
   view.innerHTML = '<div class="muted">加载中…</div>';
@@ -44,7 +45,7 @@ async function overview() {
       <div class="stat"><span>排队 / 生成中</span><b>${o.queued}<small>/ ${o.running}</small></b></div>
       <div class="stat"><span>广场公开作品</span><b>${o.publicImages}</b></div>
       <div class="stat"><span>24 小时网关成功</span><b>${o.gateway24h}<small>${o.gatewayFailed24h} 失败</small></b></div>
-      <div class="stat"><span>待补退费</span><b style="${o.pendingRefunds ? 'color:var(--gold)' : ''}">${o.pendingRefunds}</b></div>
+      <div class="stat"><a href="#refunds"><span>待处理积分</span><b style="${o.pendingRefunds ? 'color:var(--gold)' : ''}">${o.pendingRefunds}</b></a></div>
     </div>
     <div class="panel"><div class="panel-head"><h3>近 24 小时接口调用</h3><a href="#logs">查看调用记录 →</a></div>
       ${o.providerStats.length ? `<div class="table-wrap"><table class="tbl"><thead><tr><th>接口</th><th>模型</th><th class="num">调用</th><th class="num">成功率</th><th class="num">平均耗时</th><th>最近</th><th>最近报错</th></tr></thead><tbody>

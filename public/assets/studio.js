@@ -1,7 +1,9 @@
 import { $, api, confirmDialog, esc, icons, login, ratioIcon, renderTopbar, setBalance, styleArt, toast, toastError } from './ui.js';
 import { draftValues, loadDraft, saveDraft as writeDraft } from './studio-drafts.js';
+import { bindComposer } from './studio-composer-events.js';
 import { StudioFeed } from './studio-feed.js';
 import { createPromptPicker } from './studio-prompts.js';
+import { bindStudioPresets } from './studio-presets.js';
 import { ReferenceImages } from './studio-refs.js';
 import { renderGuest } from './studio-welcome.js';
 
@@ -22,7 +24,8 @@ async function init() {
   refs = new ReferenceImages(state.me, updateCost);
   feed = new StudioFeed({ me: state.me, onSample: applySample, reuse, useAsRef: (id) => refs.useAsRef(id) });
   renderComposer();
-  bindComposer();
+  bindComposer({ state, promptEl, updateCost, saveDraft, generate, rollPrompt, updatePrivacy, enhance, renderStyles, renderComposer });
+  if (state.me.user) bindStudioPresets({ readComposer: presetValues, applyPreset }).catch(toastError);
   const remix = new URLSearchParams(location.search).get('remix');
   if (remix) await applyRemix(remix);
   if (state.me.user) await feed.loadMine();
@@ -128,65 +131,6 @@ function updateCost() {
   if (me.pass) buy.href = me.pass.shopUrl;
   $('#count').textContent = `${promptEl.value.length} / ${promptEl.maxLength}`;
   updateRandomTitle();
-}
-
-function bindComposer() {
-  promptEl.addEventListener('input', () => {
-    state.lastRandomPrompt = null;
-    updateCost();
-    saveDraft();
-  });
-  promptEl.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) generate();
-  });
-  $('#randomPrompt').onclick = rollPrompt;
-  $('#clearPrompt').onclick = () => {
-    clearTimeout(state.undoTimer);
-    $('#undoPrompt')?.remove();
-    promptEl.value = '';
-    state.remixOf = null;
-    state.lastRandomPrompt = null;
-    $('#isPublic').checked = false;
-    updatePrivacy();
-    updateCost();
-    saveDraft();
-    promptEl.focus();
-  };
-  $('#showStyles').onclick = (event) => {
-    const toggle = event.currentTarget;
-    toggle.setAttribute('aria-expanded', toggle.getAttribute('aria-expanded') !== 'true');
-    renderStyles();
-  };
-  $('#styles').onclick = (e) => {
-    const b = e.target.closest('[data-style]');
-    if (!b) return;
-    state.styleId = b.dataset.style;
-    renderStyles();
-    $(`[data-style="${CSS.escape(state.styleId)}"]`).focus({ preventScroll: true });
-    saveDraft();
-  };
-  $('#ratios').onclick = (e) => {
-    const b = e.target.closest('[data-ratio]');
-    if (!b) return;
-    state.ratio = b.dataset.ratio;
-    renderComposer();
-    $(`[data-ratio="${CSS.escape(state.ratio)}"]`).focus({ preventScroll: true });
-    saveDraft();
-  };
-  $('#counts').onclick = (e) => {
-    const b = e.target.closest('[data-count]');
-    if (!b) return;
-    state.count = Number(b.dataset.count);
-    renderComposer();
-    $(`[data-count="${state.count}"]`).focus({ preventScroll: true });
-    saveDraft();
-  };
-
-  $('#noText').onchange = saveDraft;
-  $('#isPublic').onchange = updatePrivacy;
-  updatePrivacy();
-  $('#enhance').onclick = enhance;
-  $('#go').onclick = generate;
 }
 
 function updatePrivacy() {
@@ -311,14 +255,32 @@ async function applyRemix(id) {
 }
 
 function reuse(item) {
+  fillComposer(item);
+  refs.restore(item.refIds || []);
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+  toast('参数已填回创作面板', 'ok');
+}
+
+function fillComposer(item) {
   promptEl.value = item.prompt;
   if (state.me.styles.some((s) => s.id === item.styleId)) state.styleId = item.styleId;
   if (state.me.ratios.includes(item.ratio)) state.ratio = item.ratio;
   $('#noText').checked = Boolean(item.noText);
-  refs.restore(item.refIds || []);
   state.lastRandomPrompt = null;
   renderComposer();
   saveDraft();
-  window.scrollTo({ top: 0, behavior: 'smooth' });
-  toast('参数已填回创作面板', 'ok');
+}
+
+function presetValues() {
+  return { prompt: promptEl.value, styleId: state.styleId, ratio: state.ratio, noText: $('#noText').checked };
+}
+
+function applyPreset(item) {
+  if (!state.me.ratios.includes(item.ratio) || (item.styleId && !state.me.styles.some((style) => style.id === item.styleId))) {
+    throw new Error('预设的画幅或风格已下架，请使用当前可选参数重新保存');
+  }
+  state.remixOf = null;
+  if (item.styleId === null) state.styleId = null;
+  fillComposer(item);
+  toast('已应用个人预设', 'ok');
 }

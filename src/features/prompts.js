@@ -1,5 +1,7 @@
 // 提示词拼装。质量串、安全串、不要文字串都来自图文文章流水线（article/gen/article.py）实测过的版本。
 
+export const MAX_PROMPT_LENGTH = 4000;
+
 export const QUALITY = 'Eye-catching editorial magazine-cover quality: a bold visual metaphor, vivid saturated colors with a strong '
   + 'complementary accent, dramatic cinematic lighting (rim light, volumetric beams, glow), dynamic camera angle, '
   + 'rich textures and fine detail, strong sense of depth. Not flat, not plain, not minimal.';

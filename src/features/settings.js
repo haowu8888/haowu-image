@@ -3,6 +3,7 @@ import { audit, maskKey, now } from '../shared/util.js';
 import { SAFE } from './prompts.js';
 
 const SIZE_RE = /^\d{3,4}x\d{3,4}$/;
+export const MAX_GENERATION_BATCH = 8;
 
 /** 画幅 → 发给接口的 size。默认值里 3:4 的 1536x2048 是 article 一直在用的，其余按同样的像素量换算 */
 export const DEFAULTS = {
@@ -59,7 +60,7 @@ export function createSettings(db) {
           concurrency: int(l.concurrency, 1, 20, '全站同时生成数'),
           perUserRunning: int(l.perUserRunning, 1, 10, '每人同时生成数'),
           maxPending: int(l.maxPending, 1, 50, '每人排队上限'),
-          maxBatch: int(l.maxBatch, 1, 8, '一次最多张数'),
+          maxBatch: int(l.maxBatch, 1, MAX_GENERATION_BATCH, '一次最多张数'),
           dailyPerUser: int(l.dailyPerUser, 1, 10000, '每人每天上限'),
           maxAttempts: int(l.maxAttempts, 1, 20, '每张最多尝试次数')
         });

@@ -1,6 +1,7 @@
 // 717333 等中转站前面有 Cloudflare，不带 User-Agent 会被拦
 const UA = 'Mozilla/5.0 haowu-image';
 const GEN_TIMEOUT_MS = 300_000;
+const RESULT_TIMEOUT_MS = 120_000;
 const ASPECT_RATIOS = [
   ['1:1', 1], ['2:3', 2 / 3], ['3:2', 3 / 2], ['3:4', 3 / 4], ['4:3', 4 / 3],
   ['4:5', 4 / 5], ['5:4', 5 / 4], ['9:16', 9 / 16], ['16:9', 16 / 9], ['21:9', 21 / 9]
@@ -169,11 +170,16 @@ export function createProviderClient(fetchImpl) {
     for (const key of preferChat) if (key.startsWith(prefix)) preferChat.delete(key);
   };
 
+  function boundedSignal(signal, timeoutMs) {
+    const timeout = AbortSignal.timeout(timeoutMs);
+    return signal ? AbortSignal.any([signal, timeout]) : timeout;
+  }
+
   async function callRaw(provider, path, init, timeoutMs = GEN_TIMEOUT_MS) {
     const res = await fetchImpl(provider.base_url + path, {
       ...init,
       headers: { 'User-Agent': UA, Authorization: `Bearer ${provider.api_key}`, ...init.headers },
-      signal: AbortSignal.timeout(timeoutMs)
+      signal: boundedSignal(init.signal, timeoutMs)
     });
     const text = await res.text();
     const data = parsePayload(text);
@@ -190,11 +196,11 @@ export function createProviderClient(fetchImpl) {
     return (await callRaw(provider, path, init, timeoutMs)).data;
   }
 
-  async function resolveImageBuffer(data) {
+  async function resolveImageBuffer(data, signal) {
     const found = extractImageSource(data);
     if (found.buffer) return found.buffer;
     if (found.url) {
-      const res = await fetchImpl(found.url, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(120_000) });
+      const res = await fetchImpl(found.url, { headers: { 'User-Agent': UA }, signal: boundedSignal(signal, RESULT_TIMEOUT_MS) });
       if (!res.ok) throw new Error(`下载结果图失败 HTTP ${res.status}`);
       return Buffer.from(await res.arrayBuffer());
     }
@@ -202,7 +208,7 @@ export function createProviderClient(fetchImpl) {
     throw new Error(`接口没返回图片：${JSON.stringify(data).slice(0, 220)}`);
   }
 
-  async function generateViaImages(provider, model, { prompt, size, refs = [] }) {
+  async function generateViaImages(provider, model, { prompt, size, refs = [], signal }) {
     let data;
     if (refs.length) {
       const form = new FormData();
@@ -211,19 +217,19 @@ export function createProviderClient(fetchImpl) {
       form.append('size', size);
       form.append('n', '1');
       for (const r of refs) form.append('image[]', new Blob([r.buffer], { type: 'image/png' }), r.name);
-      data = await call(provider, '/images/edits', { method: 'POST', body: form });
+      data = await call(provider, '/images/edits', { method: 'POST', body: form, signal });
     } else {
       data = await call(provider, '/images/generations', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model, prompt, size, n: 1 })
+        body: JSON.stringify({ model, prompt, size, n: 1 }), signal
       });
     }
-    return resolveImageBuffer(data);
+    return resolveImageBuffer(data, signal);
   }
 
   /** CLIProxyAPI / Chat Completions 生图与改图：POST /chat/completions，参考图走 image_url data URI */
-  async function generateViaChat(provider, model, { prompt, size, refs = [] }) {
+  async function generateViaChat(provider, model, { prompt, size, refs = [], signal }) {
     const content = refs.length
       ? [
           ...refs.map((r) => ({ type: 'image_url', image_url: { url: `data:image/png;base64,${r.buffer.toString('base64')}` } })),
@@ -246,36 +252,36 @@ export function createProviderClient(fetchImpl) {
       data = await call(provider, '/chat/completions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body)
+        body: JSON.stringify(body), signal
       });
     } catch (err) {
       if (!shouldRetryPlainChat(err)) throw err;
       data = await call(provider, '/chat/completions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(baseBody)
+        body: JSON.stringify(baseBody), signal
       });
     }
-    return resolveImageBuffer(data);
+    return resolveImageBuffer(data, signal);
   }
 
   /** 调一次接口出一张图，返回图片 Buffer 及实际生效的协议（images / chat） */
-  async function generateOnceDetailed({ provider, model }, { prompt, size, refs = [] }) {
+  async function generateOnceDetailed({ provider, model }, input) {
     const mode = provider.protocol || 'auto';
     const comboKey = `${provider.id}:${model}`;
     if (mode === 'chat' || (mode === 'auto' && preferChat.has(comboKey))) {
-      return { buffer: await generateViaChat(provider, model, { prompt, size, refs }), protocol: 'chat' };
+      return { buffer: await generateViaChat(provider, model, input), protocol: 'chat' };
     }
     if (mode === 'images') {
-      return { buffer: await generateViaImages(provider, model, { prompt, size, refs }), protocol: 'images' };
+      return { buffer: await generateViaImages(provider, model, input), protocol: 'images' };
     }
     // auto：按「接口 + 模型」粒度优先标准 /images/*，遇到 404/405/501 或明确不支持时自动切换 /chat/completions
     try {
-      return { buffer: await generateViaImages(provider, model, { prompt, size, refs }), protocol: 'images' };
+      return { buffer: await generateViaImages(provider, model, input), protocol: 'images' };
     } catch (err) {
       if (!shouldFallbackToChat(err)) throw err;
       preferChat.add(comboKey);
-      return { buffer: await generateViaChat(provider, model, { prompt, size, refs }), protocol: 'chat' };
+      return { buffer: await generateViaChat(provider, model, input), protocol: 'chat' };
     }
   }
 

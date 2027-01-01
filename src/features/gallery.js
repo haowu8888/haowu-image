@@ -1,6 +1,7 @@
 import { tx } from '../db/connection.js';
 import { notFound } from '../shared/errors.js';
 import { now } from '../shared/util.js';
+import { isRetryable } from './job-batches.js';
 
 const PAGE = 30;
 const HOT_WINDOW_MS = 30 * 86400_000;
@@ -17,6 +18,7 @@ const PUBLIC_WHERE = "g.is_public = 1 AND g.hidden = 0 AND g.status = 'done' AND
 export const authorName = (u) => u.display_name || `${String(u.email).slice(0, 2)}***`;
 
 function failureText(g) {
+  if (g.status === 'failed' && g.charge_in_flight) return `${g.error}（积分核对中）`;
   if (g.status !== 'failed' || !g.charged || !g.cost) return g.error;
   const reason = g.error.replace(/（积分已退回）$/, '');
   return reason + (g.refunded ? '（积分已退回）' : '（积分退回中）');
@@ -37,7 +39,7 @@ export function viewGeneration(g, { mine = false, styleName, author, liked } = {
   if (mine) {
     Object.assign(v, {
       mode: g.mode, noText: Boolean(g.no_text), refIds: JSON.parse(g.ref_ids), cost: g.cost, refunded: Boolean(g.refunded),
-      error: failureText(g), hidden: Boolean(g.hidden), durationMs: g.duration_ms, startedAt: g.started_at
+      error: failureText(g), retryable: isRetryable(g), hidden: Boolean(g.hidden), durationMs: g.duration_ms, startedAt: g.started_at
     });
   }
   return v;

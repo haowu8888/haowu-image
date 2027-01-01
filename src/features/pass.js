@@ -24,9 +24,17 @@ export function createPassClient({ url, clientId, clientSecret, fetchImpl = fetc
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       // 余额不足等业务错误原样带回；通行证自己出错统一算 502
-      const remote = data.error || {};
+      const remote = data?.error || {};
       throw new AppError(res.status >= 500 ? 502 : res.status, remote.code || 'PASS_ERROR',
         remote.message || `通行证返回 ${res.status}`, remote);
+    }
+    return data;
+  }
+
+  async function changeBalance(path, input) {
+    const data = await call('POST', path, input);
+    if (!Number.isSafeInteger(data?.balance) || data.balance < 0) {
+      throw badGateway('通行证未返回有效的积分余额', 'PASS_UNCONFIRMED');
     }
     return data;
   }
@@ -38,8 +46,8 @@ export function createPassClient({ url, clientId, clientSecret, fetchImpl = fetc
     },
     exchange: (code, redirectUri) => call('POST', '/oauth/token', { code, redirect_uri: redirectUri }),
     getUser: (passUserId) => call('GET', `/api/apps/v1/users/${passUserId}`),
-    consume: (input) => call('POST', '/api/apps/v1/wallet/consume', input),
-    refund: (input) => call('POST', '/api/apps/v1/wallet/refund', input),
+    consume: (input) => changeBalance('/api/apps/v1/wallet/consume', input),
+    refund: (input) => changeBalance('/api/apps/v1/wallet/refund', input),
     grant: (input) => call('POST', '/api/apps/v1/wallet/grant', input),
     ledger: (passUserId) => call('GET', `/api/apps/v1/users/${passUserId}/ledger`)
   };

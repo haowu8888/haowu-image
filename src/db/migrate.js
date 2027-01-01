@@ -204,6 +204,30 @@ const MIGRATIONS = [
   `,
   `
   CREATE INDEX attempts_provider_model_time ON attempts(provider_id, model, created_at DESC, id DESC);
+  `,
+  `
+  ALTER TABLE generations ADD COLUMN charge_in_flight INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE generations ADD COLUMN refund_last_attempt_at TEXT;
+  ALTER TABLE generations ADD COLUMN refund_last_error TEXT NOT NULL DEFAULT '';
+  ALTER TABLE generations ADD COLUMN retry_of TEXT;
+  -- 旧版按插入顺序逐张扣费，同一批只有第一张未标记扣费的任务可能已发出请求。
+  UPDATE generations SET charge_in_flight = 1 WHERE rowid IN (
+    SELECT MIN(rowid) FROM generations WHERE error = '扣费中' AND charged = 0 AND cost > 0 GROUP BY batch_id
+  );
+  CREATE UNIQUE INDEX generations_retry_of ON generations(retry_of) WHERE retry_of IS NOT NULL;
+  CREATE INDEX generations_batch_user ON generations(batch_id, user_id);
+
+  CREATE TABLE studio_presets (
+    id TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    style_id TEXT,
+    ratio TEXT NOT NULL,
+    no_text INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX studio_presets_user ON studio_presets(user_id, created_at DESC);
   `
 ];
 
